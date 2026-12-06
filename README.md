@@ -10,7 +10,7 @@ The project consists of a ReShade add-on and a small native integration patch ag
 
 Download the portable ZIP from [Releases](https://github.com/brpjerry/eldenringrt-freefps/releases), extract it into a writable folder outside the game's `Game` directory, and double-click `eldenring-rt-batching.me3` after installing [ME3](https://github.com/garyttierney/me3/releases/latest). The profile runs offline and uses the game's normal save file (`ER0000.sl2`), with no savefile override. Enable ray tracing in the game and reload your character after changing RT.
 
-For ME3 Manager, import the ZIP or its `.me3` profile. The native entry is `EldenRingRT.dll` with early loading enabled; the profile also lists its companion files so the manager copies the complete mod.
+For ME3 Manager, import the ZIP or its `.me3` profile. The native entry is `EldenRingRT.dll` with early loading enabled; the profile also lists the add-on and the two settings files so the manager copies what the runtime loads.
 
 See [the installation instructions](package/README.txt) for save handling, optional ReShade effects, configuration and removal. The published package contains no CMD/PowerShell launchers or live-control scripts. It does not unlock the game's FPS cap.
 

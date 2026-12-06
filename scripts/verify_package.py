@@ -73,7 +73,7 @@ def validate_package(archive, expected_commit=None):
         if sha(members[name]) != manifest["binary_sha256"][name]:
             raise ValueError(f"Manifest binary hash mismatch: {name}")
     profile = tomllib.loads(members["eldenring-rt-batching.me3"].decode())
-    validate_profile(profile, ROOT)
+    validate_profile(profile)
     if manifest.get("savefile") is not None:
         raise ValueError("Public package must not override the game save filename.")
     config = configparser.ConfigParser()

@@ -25,8 +25,9 @@ QUICK INSTALL
 ME3 MANAGER
 
 Import this ZIP or the included eldenring-rt-batching.me3 profile. It registers
-EldenRingRT.dll as an early-loading native mod and lists the companion files
-for the manager to copy. RT-Pass-Probe.addon64 is loaded by the runtime.
+EldenRingRT.dll as an early-loading native mod and lists RT-Pass-Probe.addon64,
+RTVegetation.ini and ReShade.ini for the manager to copy beside it; the runtime
+loads RT-Pass-Probe.addon64 and reads both settings files.
 If adding the DLL as an external mod manually, keep the whole extracted folder
 together and enable early loading for EldenRingRT.dll.
 

@@ -6,7 +6,7 @@ The add-on recognizes vegetation animation from available pipeline debug names a
 
 The add-on resolves the native bridge from the same ReShade module handle used for add-on registration. It no longer depends on the old `.asi` filename. The packaged runtime is `EldenRingRT.dll`; its initialization treats that filename as a portable native module, keeping settings and add-on discovery beside the DLL. Stock ReShade and renamed older releases lack this initialization change.
 
-The ME3 profile loads the DLL early. Its `config` companion list tells ME3 Manager to copy the add-on, settings, documentation and notices alongside the native DLL when importing the profile. These entries are manager metadata; the runtime still loads `RT-Pass-Probe.addon64` through ReShade's normal add-on mechanism.
+The ME3 profile loads the DLL early. Its `config` companion list tells ME3 Manager to copy the add-on and the two settings files (`RTVegetation.ini`, `ReShade.ini`) alongside the native DLL when importing the profile; documentation, notices and checksums stay in the ZIP. These entries are manager metadata; the runtime still loads `RT-Pass-Probe.addon64` through ReShade's normal add-on mechanism.
 
 ## Eligible refits
 
