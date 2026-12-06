@@ -45,7 +45,7 @@ The native build accepts `-SdkVersion` for another installed SDK; that combinati
 python scripts/package.py --binaries build/bin --output dist
 ```
 
-The output is `dist/EldenRing-RT-Batching-1.1.0-portable.zip` plus a SHA-256 file. The archive contains only the two runtime files, four package templates, license notices, a manifest and checksums. It includes no developer scripts, source checkout, captures, game data or other mods.
+The output is `dist/EldenRing-RT-Batching-1.2.0-portable.zip` plus a SHA-256 file. The archive contains only the runtime DLL, four package templates, license notices, a manifest and checksums. It includes no developer scripts, source checkout, captures, game data or other mods.
 
 The packager records actual binary hashes. It reports whether they match the original game-tested binaries; a freshly compiled artifact does not inherit that validation merely because compilation passed. Run the GPU test and an offline in-game check before claiming hardware/game validation for a new binary build. CI-built experimental releases explicitly distinguish compilation/package checks from those hardware tests.
 

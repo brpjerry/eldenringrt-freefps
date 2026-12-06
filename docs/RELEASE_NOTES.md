@@ -1,10 +1,8 @@
-RT Batching 1.1.0 batches more refits and no longer reserves large scratch memory.
+RT Batching 1.2.0 ships as a single DLL. Batching behavior and defaults are unchanged from 1.1.0.
 
-- Refits after character and other animation are now batched together with vegetation (`BatchAllAnimation=1`, default). On an RTX 5090 at 4K RT Maximum under Proton, this measured about 5% higher FPS than 1.0.3's vegetation-only batching (98–101 vs 92–97 FPS at one fixed view). Set `BatchAllAnimation=0` to restore 1.0.x behavior.
-- Scratch memory is sized to the refits: about 4 MiB instead of about 136 MiB at the same view. Fixed 8 MiB per-command-list arenas could fill the 512 MiB pool in long sessions and silently switch batching off.
-- The optional two-frame update schedule (`UpdateInterval=2`) still applies only to vegetation.
-- CI now publishes the standalone GPU test so it can run on real hardware. It passed on an RTX 5090 under GE-Proton11-14.
+- The RT Pass Probe add-on is now built into `EldenRingRT.dll`; there is no separate `RT-Pass-Probe.addon64`. A leftover copy from an older install is ignored, with a warning in `ReShade.log`, and can be deleted.
+- The `.me3` profile lists only the two settings files (`RTVegetation.ini`, `ReShade.ini`) for ME3 Manager to copy beside the DLL. README, license notices, checksums and the manifest still ship in the ZIP but are no longer copied on import.
 
-To upgrade, extract the ZIP into a fresh folder and replace the previous RT Batching entry. Keep the companion add-on and settings together with `EldenRingRT.dll`. If you keep an old `RTVegetation.ini`, the new default still applies unless the file sets `BatchAllAnimation=0`.
+To upgrade, extract the ZIP into a fresh folder and replace the previous RT Batching entry, or replace `EldenRingRT.dll` in your existing folder and delete `RT-Pass-Probe.addon64`. If ME3 Manager imported an earlier version, re-import the profile or shorten the entry's `config` list to the two settings files.
 
-Experimental release: compiled and packaged in CI; the GPU test and in-game measurements ran on Linux/Proton with an RTX 5090. Native Windows was not re-tested for this release.
+Experimental release: compiled and packaged in CI, where the DLL loading test checks the built-in add-on. The native batching code is unchanged from 1.1.0, so the GPU test was not re-run on hardware. An in-game smoke check ran on Linux/Proton with an RTX 5090: the built-in add-on loaded with batching enabled and the session exited cleanly. FPS was not re-measured, and native Windows was not tested.
