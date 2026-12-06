@@ -45,7 +45,7 @@ def main():
             errors.append(f"Player package contains a script: {path.name}")
     profile = tomllib.loads((ROOT / "package" / "eldenring-rt-batching.me3").read_text(encoding="utf-8"))
     try:
-        validate_profile(profile, ROOT)
+        validate_profile(profile)
     except ValueError as error:
         errors.append(str(error))
     pin = json.loads((ROOT / "upstream.json").read_text(encoding="utf-8"))

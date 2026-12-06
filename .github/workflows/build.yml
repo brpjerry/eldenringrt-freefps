@@ -50,7 +50,7 @@ jobs:
           python -m venv .venv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./.venv/Scripts/python.exe -m pip install -r requirements-build.txt
-      - name: Build runtime, add-on and tests
+      - name: Build runtime and tests
         run: ./scripts/build.ps1 -Jobs 4
       - name: Package and verify
         run: |

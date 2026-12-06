@@ -7,7 +7,7 @@
 - Internet access for the pinned ReShade sources, submodules and Python packages.
 - A DXR-capable GPU for the optional GPU test. Install Windows Graphics Tools to enable the DirectX debug layer.
 
-The original game-tested runtime used MSVC 14.38; the original add-on/test used 14.44. Both used SDK 10.0.26100.0. A rebuild can have different hashes because of compiler versions and build metadata; the scripts do not claim bit-for-bit reproducibility.
+The original game-tested runtime used MSVC 14.38; the original separate add-on and test used 14.44. Both used SDK 10.0.26100.0. A rebuild can have different hashes because of compiler versions and build metadata; the scripts do not claim bit-for-bit reproducibility.
 
 ## Prepare and build
 
@@ -20,21 +20,20 @@ python -m venv .venv
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -RunGpuTests
 ```
 
-The preparation script checks out ReShade commit `18deaa52de0c425a78b329e9cb3c497281cd00ec`, initializes its submodules, applies the integration patch, and copies the canonical native files into the dependency checkout. It also supplies the matching Khronos XML registries to GLAD's reproducible-generation directory.
+The preparation script checks out ReShade commit `18deaa52de0c425a78b329e9cb3c497281cd00ec`, initializes its submodules, applies the integration patch, and copies the canonical native and add-on sources into the dependency checkout (`source/d3d12/` and `source/er_probe/`). It also supplies the matching Khronos XML registries to GLAD's reproducible-generation directory.
 
-Edit native code in `src/native/`, then rerun preparation. Do not maintain separate edits in `external/reshade`. A checkout prepared with an earlier committed version of the integration patch is upgraded in place. Unexpected patch conflicts fail instead of resetting local changes.
+Edit native code in `src/native/` and add-on code in `src/addon/`, then rerun preparation. Do not maintain separate edits in `external/reshade`. A checkout prepared with an earlier committed version of the integration patch is upgraded in place. Unexpected patch conflicts fail instead of resetting local changes.
 
-The build script discovers VS 2022 through vswhere, enters its x64 developer environment, and builds the runtime, add-on and test. It creates:
+The build script discovers VS 2022 through vswhere, enters its x64 developer environment, and builds the runtime (with the built-in add-on) and tests. It creates:
 
 - `build/bin/EldenRingRT.dll`
-- `build/bin/RT-Pass-Probe.addon64`
 - `build/tests/native_batch_test.exe`
 - `build/tests/runtime_load_test.exe`
 - Build/test logs under `build/`
 
-Use `-Target Native`, `-Target Addon` or `-Target Test` to build one component. `-RunGpuTests` runs the standalone test when Test or All is selected. The Test target needs the Windows toolchain, but does not need the ReShade checkout or Python environment. A GPU is needed only with -RunGpuTests.
+Use `-Target Native` or `-Target Test` to build one component. `-RunGpuTests` runs the standalone test when Test or All is selected. The Test target needs the Windows toolchain, but does not need the ReShade checkout or Python environment. A GPU is needed only with -RunGpuTests.
 
-An All build also runs the runtime DLL loading test using the D3D12 WARP software adapter. The test executable lives outside the package directory and verifies settings lookup, bridge exports, automatic companion loading, and device callbacks. It does not execute DXR work or launch the game.
+An All build also runs the runtime DLL loading test using the D3D12 WARP software adapter. The test executable lives outside the package directory and verifies settings lookup, bridge exports, the built-in add-on, that a leftover `RT-Pass-Probe.addon64` is skipped, and device callbacks. It does not execute DXR work or launch the game.
 
 Native compilation defaults to one compiler worker; use `-Jobs` to change it.
 
@@ -46,7 +45,7 @@ The native build accepts `-SdkVersion` for another installed SDK; that combinati
 python scripts/package.py --binaries build/bin --output dist
 ```
 
-The output is `dist/EldenRing-RT-Batching-1.1.0-portable.zip` plus a SHA-256 file. The archive contains only the two runtime files, four package templates, license notices, a manifest and checksums. It includes no developer scripts, source checkout, captures, game data or other mods.
+The output is `dist/EldenRing-RT-Batching-1.2.0-portable.zip` plus a SHA-256 file. The archive contains only the runtime DLL, four package templates, license notices, a manifest and checksums. It includes no developer scripts, source checkout, captures, game data or other mods.
 
 The packager records actual binary hashes. It reports whether they match the original game-tested binaries; a freshly compiled artifact does not inherit that validation merely because compilation passed. Run the GPU test and an offline in-game check before claiming hardware/game validation for a new binary build. CI-built experimental releases explicitly distinguish compilation/package checks from those hardware tests.
 

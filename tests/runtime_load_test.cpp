@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Exercise real DLL loading and add-on discovery using the software D3D12 adapter.
+// Exercise real DLL loading and the built-in add-on using the software D3D12 adapter.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -28,6 +28,11 @@ fs::path module_path(HMODULE module) {
     path.resize(length);
     return path;
 }
+std::string read_text(const fs::path& path) {
+    std::ifstream file(path);
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+// Bugs caught: 0, False positives: 0
 int wmain(int argc, wchar_t** argv) {
     try {
         require(argc == 2, "Pass the absolute runtime DLL path");
@@ -39,6 +44,7 @@ int wmain(int argc, wchar_t** argv) {
         SetEnvironmentVariableW(L"RESHADE_BASE_PATH_OVERRIDE", nullptr);
         SetEnvironmentVariableW(L"RESHADE_DISABLE_LOADING_CHECK", nullptr);
         SetEnvironmentVariableW(L"RESHADE_DISABLE_GRAPHICS_HOOK", nullptr);
+        SetEnvironmentVariableW(L"RESHADE_DISABLE_LOGGING", nullptr);
         const HMODULE runtime = LoadLibraryW(runtime_path.c_str());
         require(runtime != nullptr, "Runtime DLL failed to load");
         for (const char* name : {"ERBatchTag", "ERBatchControl", "ERBatchStatus", "ERBatchTick", "ERBatchTrace"})
@@ -65,18 +71,19 @@ int wmain(int argc, wchar_t** argv) {
         check(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "EnumWarpAdapter");
         ComPtr<ID3D12Device> device;
         check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "D3D12CreateDevice(WARP)");
-        const HMODULE addon = GetModuleHandleW(L"RT-Pass-Probe.addon64");
-        require(addon && fs::equivalent(module_path(addon), runtime_path.parent_path() / "RT-Pass-Probe.addon64"),
-                "Companion add-on was not loaded from the package");
+        // The build places a placeholder RT-Pass-Probe.addon64 beside the runtime, as an old package would leave.
+        require(GetModuleHandleW(L"RT-Pass-Probe.addon64") == nullptr, "A separate RT Pass Probe add-on was loaded");
+        const std::string reshade_log = read_text(runtime_path.parent_path() / "ReShade.log");
+        require(reshade_log.find("because RT Pass Probe is built into this runtime") != std::string::npos,
+                "Leftover RT-Pass-Probe.addon64 was not skipped");
         const auto control = reinterpret_cast<unsigned(*)(unsigned)>(GetProcAddress(runtime, "ERBatchControl"));
-        require(control(99) == 2, "Add-on failed to connect the batching bridge or read BatchMode=2");
-        std::ifstream log(runtime_path.parent_path() / "probe.log");
-        const std::string messages((std::istreambuf_iterator<char>(log)), std::istreambuf_iterator<char>());
-        require(messages.find("native bridge=1") != std::string::npos, "Add-on did not report a working bridge");
-        require(messages.find("D3D12 device registered") != std::string::npos, "Add-on did not receive the device callback");
+        require(control(99) == 2, "Built-in add-on did not read BatchMode=2");
+        const std::string messages = read_text(runtime_path.parent_path() / "probe.log");
+        require(messages.find("native bridge=1") != std::string::npos, "Built-in add-on did not report loading");
+        require(messages.find("D3D12 device registered") != std::string::npos, "Built-in add-on did not receive the device callback");
         device.Reset(); adapter.Reset(); factory.Reset();
         require(FreeLibrary(runtime) != FALSE, "Runtime failed to unload");
-        std::cout << "PASS: portable DLL base path, settings, all bridge exports, automatic add-on load and WARP device callback.\n";
+        std::cout << "PASS: portable DLL base path, settings, all bridge exports, built-in add-on, leftover add-on skipped and WARP device callback.\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << "\n";

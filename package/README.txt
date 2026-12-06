@@ -25,8 +25,9 @@ QUICK INSTALL
 ME3 MANAGER
 
 Import this ZIP or the included eldenring-rt-batching.me3 profile. It registers
-EldenRingRT.dll as an early-loading native mod and lists the companion files
-for the manager to copy. RT-Pass-Probe.addon64 is loaded by the runtime.
+EldenRingRT.dll as an early-loading native mod and lists RTVegetation.ini and
+ReShade.ini for the manager to copy beside it. The batching add-on is built
+into EldenRingRT.dll; there is no separate add-on file.
 If adding the DLL as an external mod manually, keep the whole extracted folder
 together and enable early loading for EldenRingRT.dll.
 
@@ -36,6 +37,8 @@ Extract into a fresh folder and replace the previous RT Batching native entry
 with EldenRingRT.dll. Keep one RT Batching runtime enabled in the profile.
 Versions through 1.0.2 used ReShade64.asi; simply renaming that old binary does
 not provide the DLL loading changes in this release.
+Versions through 1.1.0 also shipped RT-Pass-Probe.addon64. It is now built into
+EldenRingRT.dll; a leftover copy is ignored and can be deleted.
 
 REQUIREMENTS AND SCOPE
 
@@ -108,7 +111,7 @@ all areas, other hooks and every GPU have not been validated.
 
 The package manifest records whether these binaries match the original
 game-tested build. Rebuilt binaries require their own validation.
-No automatic GPU profiling is active. The diagnostic-capable add-on may create
+No automatic GPU profiling is active. The built-in diagnostic add-on may create
 probe.log, command files and up to eight local animation shader dumps in a
 shaders folder. Those generated files are not installation dependencies and
 are not included in the ZIP. ReShade also creates local logs and settings. Do not redistribute your used folder wholesale; share the ZIP.

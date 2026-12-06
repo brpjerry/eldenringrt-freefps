@@ -37,7 +37,7 @@ def main():
         if path.is_file():
             members[path.relative_to(ROOT).as_posix()] = path.read_bytes()
     profile = tomllib.loads(members["eldenring-rt-batching.me3"].decode())
-    validate_profile(profile, ROOT)
+    validate_profile(profile)
     original = hashes == PIN["original_game_tested_sha256"]
     manifest = {
         "name": "Elden Ring RT Batching", "version": version,

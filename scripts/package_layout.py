@@ -1,20 +1,19 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Public package layout and ME3 Manager companion-file contract."""
-BINARIES = ("EldenRingRT.dll", "RT-Pass-Probe.addon64")
+# The RT Pass Probe add-on is built into the runtime DLL.
+BINARIES = ("EldenRingRT.dll",)
 TEMPLATES = ("README.txt", "ReShade.ini", "RTVegetation.ini", "eldenring-rt-batching.me3")
+# Settings the runtime reads from beside EldenRingRT.dll. ME3 Manager copies only
+# these; documentation, notices and checksums stay in the ZIP.
+RUNTIME_COMPANIONS = ("RTVegetation.ini", "ReShade.ini")
 
-def companion_files(root):
-    files = set(BINARIES[1:] + TEMPLATES + ("LICENSE", "THIRD_PARTY.md", "manifest.json", "SHA256SUMS.txt"))
-    files.update(p.relative_to(root).as_posix() for p in (root / "licenses").rglob("*") if p.is_file())
-    return sorted(files)
+def public_native():
+    return {"path": BINARIES[0], "load_early": True, "config": sorted(RUNTIME_COMPANIONS)}
 
-def public_native(root):
-    return {"path": BINARIES[0], "load_early": True, "config": companion_files(root)}
-
-def validate_profile(profile, root):
+def validate_profile(profile):
     if profile.get("start_online") is not False or profile.get("packages"):
         raise ValueError("Public profile must be standalone and offline.")
     if "savefile" in profile:
         raise ValueError("Public profile must not override the game save filename.")
-    if profile.get("natives") != [public_native(root)]:
-        raise ValueError("Public profile must load the runtime DLL early and list every companion file.")
+    if profile.get("natives") != [public_native()]:
+        raise ValueError("Public profile must load the runtime DLL early and list only its runtime companion files.")

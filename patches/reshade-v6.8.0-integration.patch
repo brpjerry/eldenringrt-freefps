@@ -1,5 +1,5 @@
 diff --git a/ReShade.vcxproj b/ReShade.vcxproj
-index 1948e3e..adc493f 100644
+index 1948e3e..0659267 100644
 --- a/ReShade.vcxproj
 +++ b/ReShade.vcxproj
 @@ -1,4 +1,4 @@
@@ -8,7 +8,21 @@ index 1948e3e..adc493f 100644
  <Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
    <ItemGroup Label="ProjectConfigurations">
      <ProjectConfiguration Include="Debug|Win32">
-@@ -567,6 +567,7 @@
+@@ -535,6 +535,13 @@
+       <ForcedIncludeFiles>reshade.hpp;%(ForcedIncludeFiles)</ForcedIncludeFiles>
+       <PreprocessorDefinitions>BUILTIN_ADDON;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+     </ClCompile>
++    <ClCompile Include="source\er_probe\rt_pass_probe.cpp">
++      <LanguageStandard>stdcpp20</LanguageStandard>
++      <PreprocessorDefinitions>BUILTIN_ADDON;%(PreprocessorDefinitions)</PreprocessorDefinitions>
++    </ClCompile>
++    <ClCompile Include="source\er_probe\gpu_profiler.cpp">
++      <LanguageStandard>stdcpp20</LanguageStandard>
++    </ClCompile>
+     <ClCompile Include="source\addon.cpp" />
+     <ClCompile Include="source\addon_manager.cpp" />
+     <ClCompile Include="source\d2d1\d2d1.cpp" />
+@@ -567,6 +574,7 @@
      <ClCompile Include="source\d3d11\d3d11_resource.cpp" />
      <ClCompile Include="source\d3d12\d3d12.cpp" />
      <ClCompile Include="source\d3d12\d3d12_command_list.cpp" />
@@ -16,6 +30,62 @@ index 1948e3e..adc493f 100644
      <ClCompile Include="source\d3d12\d3d12_command_queue.cpp" />
      <ClCompile Include="source\d3d12\d3d12_command_queue_downlevel.cpp" />
      <ClCompile Include="source\d3d12\d3d12_descriptor_heap.cpp" />
+diff --git a/source/addon_manager.cpp b/source/addon_manager.cpp
+index 55c1957..accf3e1 100644
+--- a/source/addon_manager.cpp
++++ b/source/addon_manager.cpp
+@@ -16,6 +16,8 @@ extern void register_addon_depth();
+ extern void register_addon_effect_runtime_sync();
+ extern void unregister_addon_depth();
+ extern void unregister_addon_effect_runtime_sync();
++extern void register_addon_rt_pass_probe();
++extern void unregister_addon_rt_pass_probe();
+ 
+ extern HMODULE g_module_handle;
+ 
+@@ -187,6 +189,20 @@ void reshade::load_addons()
+ 			register_addon_effect_runtime_sync();
+ 		}
+ 	}
++	{	addon_info &info = addon_loaded_info.emplace_back();
++		info.name = "RT Pass Probe";
++		info.description = "Tags Elden Ring animation refits for batching and reads RTVegetation.ini.";
++		info.author = "RT Batching";
++		info.api_version = RESHADE_API_VERSION;
++		info.external = false;
++
++		if (std::find(disabled_addons.cbegin(), disabled_addons.cend(), info.name) == disabled_addons.cend())
++		{
++			info.handle = g_module_handle;
++
++			register_addon_rt_pass_probe();
++		}
++	}
+ #endif
+ 
+ 	// Initialize any add-ons that were registered externally
+@@ -234,6 +250,13 @@ void reshade::load_addons()
+ #endif
+ 			continue;
+ 
++		// RT Pass Probe is built in; a copy left over from an older package would register its events twice
++		if (_wcsicmp(path.filename().c_str(), L"RT-Pass-Probe.addon64") == 0)
++		{
++			log::message(log::level::warning, "Skipped loading add-on from '%s' because RT Pass Probe is built into this runtime. Delete the file.", path.u8string().c_str());
++			continue;
++		}
++
+ #if RESHADE_ADDON == 1
+ 		// Indicate that add-ons exist that could not be loaded because this build of ReShade has only limited add-on functionality
+ 		addon_all_loaded = false;
+@@ -379,6 +402,7 @@ void reshade::unload_addons()
+ #if 1
+ 	unregister_addon_depth();
+ 	unregister_addon_effect_runtime_sync();
++	unregister_addon_rt_pass_probe();
+ #endif
+ 
+ 	// Remove all unloaded add-ons
 diff --git a/source/d3d12/d3d12_command_list.cpp b/source/d3d12/d3d12_command_list.cpp
 index 44f3d73..4f8759e 100644
 --- a/source/d3d12/d3d12_command_list.cpp
