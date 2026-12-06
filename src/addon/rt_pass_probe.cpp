@@ -2,8 +2,12 @@
 // GPU pass logger and refit batching tagger, built into EldenRingRT.dll as a
 // ReShade built-in add-on (see register_addon_rt_pass_probe).
 // Uses Mason Petrosky's MIT-licensed GpuProfiler; see licenses/Mason-Petrosky-MIT.txt.
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <reshade.hpp>
 #include "gpu_profiler.hpp"

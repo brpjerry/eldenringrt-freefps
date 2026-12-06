@@ -1,5 +1,5 @@
 diff --git a/ReShade.vcxproj b/ReShade.vcxproj
-index 1948e3e..99d3d9b 100644
+index 1948e3e..0659267 100644
 --- a/ReShade.vcxproj
 +++ b/ReShade.vcxproj
 @@ -1,4 +1,4 @@
@@ -8,12 +8,13 @@ index 1948e3e..99d3d9b 100644
  <Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
    <ItemGroup Label="ProjectConfigurations">
      <ProjectConfiguration Include="Debug|Win32">
-@@ -535,6 +535,12 @@
+@@ -535,6 +535,13 @@
        <ForcedIncludeFiles>reshade.hpp;%(ForcedIncludeFiles)</ForcedIncludeFiles>
        <PreprocessorDefinitions>BUILTIN_ADDON;%(PreprocessorDefinitions)</PreprocessorDefinitions>
      </ClCompile>
 +    <ClCompile Include="source\er_probe\rt_pass_probe.cpp">
 +      <LanguageStandard>stdcpp20</LanguageStandard>
++      <PreprocessorDefinitions>BUILTIN_ADDON;%(PreprocessorDefinitions)</PreprocessorDefinitions>
 +    </ClCompile>
 +    <ClCompile Include="source\er_probe\gpu_profiler.cpp">
 +      <LanguageStandard>stdcpp20</LanguageStandard>
@@ -21,7 +22,7 @@ index 1948e3e..99d3d9b 100644
      <ClCompile Include="source\addon.cpp" />
      <ClCompile Include="source\addon_manager.cpp" />
      <ClCompile Include="source\d2d1\d2d1.cpp" />
-@@ -567,6 +573,7 @@
+@@ -567,6 +574,7 @@
      <ClCompile Include="source\d3d11\d3d11_resource.cpp" />
      <ClCompile Include="source\d3d12\d3d12.cpp" />
      <ClCompile Include="source\d3d12\d3d12_command_list.cpp" />
