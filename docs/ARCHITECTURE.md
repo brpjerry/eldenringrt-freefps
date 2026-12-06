@@ -4,9 +4,9 @@
 
 The add-on recognizes vegetation animation from available pipeline debug names and checks shader-model bytecode. The observed shaders were compute Shader Model 6.0; the eligibility gate allows pre-RayQuery compute models through 6.4. It tags qualifying dispatches for the native runtime. Unknown shaders are conservative boundaries.
 
-The add-on resolves the native bridge from the same ReShade module handle used for add-on registration. It no longer depends on the old `.asi` filename. The packaged runtime is `EldenRingRT.dll`; its initialization treats that filename as a portable native module, keeping settings and add-on discovery beside the DLL. Stock ReShade and renamed older releases lack this initialization change.
+The add-on is compiled into `EldenRingRT.dll` and registered by ReShade's add-on manager as a built-in add-on named "RT Pass Probe", alongside ReShade's own Generic Depth and Effect Runtime Sync. It calls the native batching functions directly. A leftover `RT-Pass-Probe.addon64` from a 1.1.0 or older package is skipped with a warning in `ReShade.log`, so its events are not registered twice. The packaged runtime is `EldenRingRT.dll`; its initialization treats that filename as a portable native module, keeping settings and add-on discovery beside the DLL. Stock ReShade and renamed older releases lack this initialization change.
 
-The ME3 profile loads the DLL early. Its `config` companion list tells ME3 Manager to copy the add-on and the two settings files (`RTVegetation.ini`, `ReShade.ini`) alongside the native DLL when importing the profile; documentation, notices and checksums stay in the ZIP. These entries are manager metadata; the runtime still loads `RT-Pass-Probe.addon64` through ReShade's normal add-on mechanism.
+The ME3 profile loads the DLL early. Its `config` companion list tells ME3 Manager to copy the two settings files (`RTVegetation.ini`, `ReShade.ini`) alongside the native DLL when importing the profile; documentation, notices and checksums stay in the ZIP. These entries are manager metadata.
 
 ## Eligible refits
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// GPU pass logger and optional vegetation-only refit experiment.
-// Uses Mason Petrosky's MIT-licensed GpuProfiler; see LICENSE-Mason-Petrosky.txt.
+// GPU pass logger and refit batching tagger, built into EldenRingRT.dll as a
+// ReShade built-in add-on (see register_addon_rt_pass_probe).
+// Uses Mason Petrosky's MIT-licensed GpuProfiler; see licenses/Mason-Petrosky-MIT.txt.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -17,8 +18,13 @@
 #include <vector>
 using namespace reshade::api;
 namespace fs=std::filesystem;
-extern "C" __declspec(dllexport) const char* NAME="RT Pass Probe";
-extern "C" __declspec(dllexport) const char* DESCRIPTION="Direct-queue GPU timestamps; optional vegetation refit cadence. Baseline behavior by default.";
+// Native batching entry points, defined in er_batch.cpp in this same DLL.
+extern "C" void ERBatchTag(command_list*,unsigned);
+extern "C" unsigned ERBatchControl(unsigned);
+extern "C" void ERBatchTick(uint64_t);
+extern "C" bool ERBatchTrace(const char*);
+extern "C" void ERBatchStatus(char*,unsigned);
+extern HMODULE g_module_handle;
 namespace {
 fs::path folder;
 erdlss::GpuProfiler profiler;
@@ -32,16 +38,6 @@ std::atomic<bool> all_animation{false};
 std::shared_mutex names_mutex;
 std::unordered_map<uint64_t,std::string> names;
 std::unordered_map<uint64_t,bool> legacy_compute;
-using BatchTagFn=void(*)(command_list*,unsigned);
-using BatchControlFn=unsigned(*)(unsigned);
-using BatchStatusFn=void(*)(char*,unsigned);
-using BatchTickFn=void(*)(uint64_t);
-using BatchTraceFn=bool(*)(const char*);
-BatchTagFn batch_tag=nullptr;
-BatchControlFn batch_control=nullptr;
-BatchStatusFn batch_status=nullptr;
-BatchTickFn batch_tick=nullptr;
-BatchTraceFn batch_trace=nullptr;
 bool LegacyBytecode(const shader_desc& shader) {
     // DXBC SHDR/SHEX shader-model <=5 compute cannot read acceleration structures.
     const auto* b=static_cast<const unsigned char*>(shader.code);
@@ -148,7 +144,7 @@ bool Dispatch(command_list* list,uint32_t x,uint32_t y,uint32_t z) {
     d->last_was_blas=false;
     const auto name=Name(d->compute);
     const bool safe=IsBatchableAnimation(name)&&IsLegacy(d->compute);
-    if(batch_tag)batch_tag(list,safe?1:0);
+    ERBatchTag(list,safe?1:0);
     Boundary(list,"CS "+name+" ["+std::to_string(x)+"x"+std::to_string(y)+"x"+std::to_string(z)+"]");
     if(name.find("_Animation")!=std::string::npos) {
         d->saw_animation=true;d->only_vegetation &= safe;d->only_true_vegetation &= IsVegetation(name);d->animation=name;
@@ -174,7 +170,7 @@ bool BuildAS(command_list* list,acceleration_structure_type type,acceleration_st
     // vegetation counts refits eligible for vegetation-only cadence; other
     // batched animation (characters, animated meshes) is counted separately.
     if(eligible) ++(d->only_true_vegetation?vegetation:other_animation);
-    if(batch_tag)batch_tag(list,0x100|(eligible?1:0));
+    ERBatchTag(list,0x100|(eligible?1:0));
     bool omit=false;
     {
         std::lock_guard lock(vegetation_mutex);
@@ -224,7 +220,7 @@ void Barrier(command_list* list,uint32_t count,const resource*,const resource_us
 void Present(command_queue* queue,swapchain*,const rect*,const rect*,uint32_t,const rect*) {
     if(queue->get_device()->get_api()!=device_api::d3d12)return;
     const uint64_t now=++frame;
-    if(batch_tick)batch_tick(now);
+    ERBatchTick(now);
     if(audit_frame.load()!=0 && now>audit_frame.load()+3) {
         std::lock_guard lock(audit_mutex);
         std::error_code ec;fs::create_directories(folder/"captures",ec);
@@ -269,19 +265,19 @@ void Present(command_queue* queue,swapchain*,const rect*,const rect*,uint32_t,co
         else {std::lock_guard lock(audit_mutex);audit_rows.clear();audit_label=label;audit_frame=now+3;reply="Audit armed: "+label;}
     } else if(verb=="batch") {
         unsigned value=99;input>>value;
-        if(!batch_control || value>2 || profiler.armed())reply="Batch mode rejected";
-        else {batch_control(value);reply="Batch mode="+std::to_string(value);}
+        if(value>2 || profiler.armed())reply="Batch mode rejected";
+        else {ERBatchControl(value);reply="Batch mode="+std::to_string(value);}
     } else if(verb=="animation") {
         unsigned value=99;input>>value;
         if(value>1 || profiler.armed())reply="Animation scope rejected";
         else {all_animation=value==1;reply="Batch all animation="+std::to_string(value);}
     } else if(verb=="batchstatus") {
-        char buffer[2048]={};if(batch_status)batch_status(buffer,sizeof(buffer));reply=buffer;
+        char buffer[2048]={};ERBatchStatus(buffer,sizeof(buffer));reply=buffer;
     } else if(verb=="batchaudit") {
         std::string label;input>>label;
         bool safe=!label.empty() && label.size()<64 && label.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")==std::string::npos;
         std::error_code ec;fs::create_directories(folder/"captures",ec);
-        if(safe && batch_trace && batch_trace((folder/"captures"/("native_"+label+".csv")).string().c_str()))reply="Native audit armed";
+        if(safe && ERBatchTrace((folder/"captures"/("native_"+label+".csv")).string().c_str()))reply="Native audit armed";
         else reply="Native audit rejected";
     } else if(verb=="interval") {
         unsigned n=0;input>>n;
@@ -295,32 +291,31 @@ void Present(command_queue* queue,swapchain*,const rect*,const rect*,uint32_t,co
     Log(reply);std::ofstream(folder/"command.done")<<reply;
 }
 }
-BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
-    if(reason==DLL_PROCESS_ATTACH) {
-        if(!reshade::register_addon(module))return FALSE;
-        std::wstring path(32768,L'\0');
-        const auto length=GetModuleFileNameW(module,path.data(),static_cast<DWORD>(path.size()));
-        path.resize(length);folder=fs::path(path).parent_path();
-        if(auto runtime=reshade::internal::get_reshade_module_handle()) {
-            batch_tag=reinterpret_cast<BatchTagFn>(GetProcAddress(runtime,"ERBatchTag"));
-            batch_control=reinterpret_cast<BatchControlFn>(GetProcAddress(runtime,"ERBatchControl"));
-            batch_status=reinterpret_cast<BatchStatusFn>(GetProcAddress(runtime,"ERBatchStatus"));
-            batch_tick=reinterpret_cast<BatchTickFn>(GetProcAddress(runtime,"ERBatchTick"));
-            batch_trace=reinterpret_cast<BatchTraceFn>(GetProcAddress(runtime,"ERBatchTrace"));
-        }
-        if(batch_control)batch_control(GetPrivateProfileIntW(L"Settings",L"BatchMode",1,(folder/L"RTVegetation.ini").c_str()));
-        const auto configured=GetPrivateProfileIntW(L"Settings",L"UpdateInterval",1,(folder/L"RTVegetation.ini").c_str());
-        interval=configured>=1 && configured<=4?configured:1;
-        all_animation=GetPrivateProfileIntW(L"Settings",L"BatchAllAnimation",1,(folder/L"RTVegetation.ini").c_str())==1;
-        Log("RT batch experiment loaded; interval="+std::to_string(interval.load())+" native bridge="+std::to_string(batch_control!=nullptr)
-            +" all_animation="+std::to_string(all_animation.load()));
-#define ON(event,fn) reshade::register_event<reshade::addon_event::event>(fn)
-        ON(init_device,InitDevice);ON(destroy_device,DestroyDevice);ON(init_command_list,InitList);
-        ON(destroy_command_list,DestroyList);ON(reset_command_list,ResetList);ON(close_command_list,CloseList);
-        ON(init_pipeline,InitPipeline);ON(destroy_pipeline,DestroyPipeline);ON(bind_pipeline,BindPipeline);
-        ON(dispatch,Dispatch);ON(draw,Draw);ON(draw_indexed,DrawIndexed);ON(build_acceleration_structure,BuildAS);
-        ON(dispatch_rays,Rays);ON(barrier,Barrier);ON(present,Present);
+#define RT_PASS_PROBE_EVENTS(X) \
+    X(init_device,InitDevice) X(destroy_device,DestroyDevice) X(init_command_list,InitList) \
+    X(destroy_command_list,DestroyList) X(reset_command_list,ResetList) X(close_command_list,CloseList) \
+    X(init_pipeline,InitPipeline) X(destroy_pipeline,DestroyPipeline) X(bind_pipeline,BindPipeline) \
+    X(dispatch,Dispatch) X(draw,Draw) X(draw_indexed,DrawIndexed) X(build_acceleration_structure,BuildAS) \
+    X(dispatch_rays,Rays) X(barrier,Barrier) X(present,Present)
+// Called from ReShade's add-on manager, like its other built-in add-ons.
+void register_addon_rt_pass_probe() {
+    std::wstring path(32768,L'\0');
+    const auto length=GetModuleFileNameW(g_module_handle,path.data(),static_cast<DWORD>(path.size()));
+    path.resize(length);folder=fs::path(path).parent_path();
+    const auto settings=(folder/L"RTVegetation.ini");
+    ERBatchControl(GetPrivateProfileIntW(L"Settings",L"BatchMode",1,settings.c_str()));
+    const auto configured=GetPrivateProfileIntW(L"Settings",L"UpdateInterval",1,settings.c_str());
+    interval=configured>=1 && configured<=4?configured:1;
+    all_animation=GetPrivateProfileIntW(L"Settings",L"BatchAllAnimation",1,settings.c_str())==1;
+    // "native bridge=1" is kept for log compatibility; the bridge is now always linked in.
+    Log("RT batch experiment loaded; interval="+std::to_string(interval.load())+" native bridge=1"
+        " all_animation="+std::to_string(all_animation.load()));
+#define ON(event,fn) reshade::register_event<reshade::addon_event::event>(fn);
+    RT_PASS_PROBE_EVENTS(ON)
 #undef ON
-    } else if(reason==DLL_PROCESS_DETACH)reshade::unregister_addon(module);
-    return TRUE;
+}
+void unregister_addon_rt_pass_probe() {
+#define OFF(event,fn) reshade::unregister_event<reshade::addon_event::event>(fn);
+    RT_PASS_PROBE_EVENTS(OFF)
+#undef OFF
 }

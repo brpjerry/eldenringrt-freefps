@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""Fetch pinned ReShade, apply integration, and install canonical native sources."""
+"""Fetch pinned ReShade, apply integration, and install canonical runtime and add-on sources."""
 from pathlib import Path
 import argparse
 import json
@@ -9,6 +9,13 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = json.loads((ROOT / "upstream.json").read_text(encoding="utf-8"))
+# Canonical sources compiled into the runtime: (repo path, path inside the ReShade checkout).
+# The RT Pass Probe add-on is built in, registered from ReShade's add-on manager.
+CANONICAL_SOURCES = [
+    *((f"src/native/{n}", f"source/d3d12/{n}") for n in ("er_batch.cpp", "er_batch.hpp", "er_scratch_policy.hpp")),
+    *((f"src/addon/{n}", f"source/er_probe/{n}") for n in (
+        "rt_pass_probe.cpp", "gpu_profiler.cpp", "gpu_profiler.hpp", "vegetation_policy.hpp", "d3d12_util.hpp")),
+]
 
 def git(*args, cwd=None, capture=False, check=True):
     return subprocess.run(["git", *map(str, args)], cwd=cwd, check=check,
@@ -82,15 +89,16 @@ def main():
     git(*command, "submodule", "update", "--init", "--recursive", "--jobs", "4", cwd=target)
     git("submodule", "sync", "--recursive", cwd=target)
     print("Integration patch:", apply_integration(target, ROOT / PIN["patch"]))
-    for name in ("er_batch.cpp", "er_batch.hpp", "er_scratch_policy.hpp"):
-        shutil.copyfile(ROOT / "src" / "native" / name, target / "source" / "d3d12" / name)
+    for source, destination in CANONICAL_SOURCES:
+        (target / destination).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / source, target / destination)
     registry = target / "deps" / "glad" / "glad" / "files"
     if not registry.is_dir():
         raise SystemExit("GLAD checkout is incomplete.")
     for path in (target / "deps" / "khronos").glob("*.xml"):
         shutil.copyfile(path, registry / path.name)
     git("diff", "--check", cwd=target)
-    print("Pinned ReShade prepared; canonical native source and matching registries installed.")
+    print("Pinned ReShade prepared; canonical runtime and add-on sources and matching registries installed.")
 
 if __name__ == "__main__":
     main()

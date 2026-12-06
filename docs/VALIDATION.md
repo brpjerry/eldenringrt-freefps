@@ -31,7 +31,7 @@ A successful build or standalone test does not prove that a newly built runtime 
 
 ## DLL loading integration test
 
-Starting with 1.0.3, CI also executes `runtime_load_test.exe` against the built DLL and add-on using the D3D12 WARP software adapter. The host executable is outside the package directory and has no ReShade configuration. The test checks DLL-local settings, all batching exports, automatic add-on discovery, native bridge activation, and the D3D12 device callback. This is a loading test; it does not validate DXR correctness, in-game visuals, or the ME3 Manager GUI.
+Starting with 1.0.3, CI also executes `runtime_load_test.exe` against the built DLL using the D3D12 WARP software adapter. The host executable is outside the package directory and has no ReShade configuration. The test checks DLL-local settings, all batching exports, the built-in RT Pass Probe add-on, that a leftover `RT-Pass-Probe.addon64` beside the DLL is skipped, and the D3D12 device callback. Through 1.1.0 the add-on was a separate `RT-Pass-Probe.addon64` and the test checked its automatic discovery instead. This is a loading test; it does not validate DXR correctness, in-game visuals, or the ME3 Manager GUI.
 
 ## Linux / Proton measurements (1.1.0 development)
 
