@@ -35,10 +35,11 @@ public:
     void track_queued(int delta);
     // Every arena this recording references, for submission receipts.
     std::vector<std::shared_ptr<arena>> scratch() const;
-    void *internal_impl() const;
-    struct impl;
 private:
+    struct impl;
     std::unique_ptr<impl> p;
+    void flush_internal(const char *reason, bool external_work);
+    friend struct async_access;
 };
 void execute_lists(ID3D12CommandQueue *, UINT count, ID3D12CommandList *const *orig_lists, state *const *states,
                    const std::vector<std::shared_ptr<arena>> &arenas);

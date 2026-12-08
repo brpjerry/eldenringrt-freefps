@@ -45,7 +45,7 @@ std::atomic<uint32_t> interval{1};
 // Also batch refits after other pre-RayQuery animation compute (skinned
 // characters and other animated meshes), not only recognized vegetation.
 std::atomic<bool> all_animation{false};
-bool draw_hooks_registered=false;
+bool compact_enabled_at_startup=false;
 struct PipelineMeta {
     std::string name;
     bool is_legacy=false;
@@ -191,17 +191,6 @@ bool Draw(command_list* list,uint32_t,uint32_t,uint32_t,uint32_t) {
     return false;
 }
 bool DrawIndexed(command_list* list,uint32_t a,uint32_t b,uint32_t c,int32_t,uint32_t d) {return Draw(list,a,b,c,d);}
-void SetDrawHooks(bool enable) {
-    if(enable == draw_hooks_registered) return;
-    if(enable) {
-        reshade::register_event<reshade::addon_event::draw>(Draw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(DrawIndexed);
-    } else {
-        reshade::unregister_event<reshade::addon_event::draw>(Draw);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(DrawIndexed);
-    }
-    draw_hooks_registered = enable;
-}
 bool BuildAS(command_list* list,acceleration_structure_type type,acceleration_structure_build_flags flags,
              uint32_t input_count,const acceleration_structure_build_input* inputs,resource scratch,uint64_t scratch_offset,resource_view source,
              resource_view dest,acceleration_structure_build_mode mode) {
@@ -283,7 +272,7 @@ void Present(command_queue* queue,swapchain*,const rect*,const rect*,uint32_t,co
                 {reinterpret_cast<uint64_t>(profiler.readback())},0,sizeof(uint64_t));
             queue->flush_immediate_command_list();queue->wait_idle();
         }
-        auto status=profiler.Write(folder/"captures");SetDrawHooks(false);ERBatchProfiling(0);Log(status);std::ofstream(folder/"command.done")<<status;
+        auto status=profiler.Write(folder/"captures");ERBatchProfiling(0);Log(status);std::ofstream(folder/"command.done")<<status;
     }
     static ULONGLONG last_poll=0;
     if(GetTickCount64()-last_poll<200)return;
@@ -303,7 +292,7 @@ void Present(command_queue* queue,swapchain*,const rect*,const rect*,uint32_t,co
             UINT64 frequency=0;
             HRESULT hr=reinterpret_cast<ID3D12CommandQueue*>(queue->get_native())->GetTimestampFrequency(&frequency);
             if(FAILED(hr)||!frequency)reply="No timestamp frequency";
-            else {ERBatchProfiling(1);SetDrawHooks(true);profiler.set_frequency(frequency);profiler.Arm(now+3,count,label);reply="Capture armed: "+label;}
+            else {ERBatchProfiling(1);profiler.set_frequency(frequency);profiler.Arm(now+3,count,label);reply="Capture armed: "+label;}
         }
     } else if(verb=="audit") {
         std::string label;input>>label;
@@ -327,7 +316,7 @@ void Present(command_queue* queue,swapchain*,const rect*,const rect*,uint32_t,co
         else {ERBatchAnimOverlap(value);reply="AnimOverlap="+std::to_string(value);}
     } else if(verb=="compact") {
         unsigned value=99;input>>value;
-        if(value>1 || profiler.armed())reply="Compact rejected";
+        if(value>1 || profiler.armed() || (value==1 && !compact_enabled_at_startup))reply="Compact rejected";
         else {ERBatchCompactStatic(value);reply="CompactStatic="+std::to_string(value);}
     } else if(verb=="asyncblas") {
         unsigned value=99;input>>value;
@@ -362,7 +351,7 @@ void Present(command_queue* queue,swapchain*,const rect*,const rect*,uint32_t,co
     X(init_device,InitDevice) X(destroy_device,DestroyDevice) X(init_command_list,InitList) \
     X(destroy_command_list,DestroyList) X(reset_command_list,ResetList) X(close_command_list,CloseList) \
     X(init_pipeline,InitPipeline) X(destroy_pipeline,DestroyPipeline) X(bind_pipeline,BindPipeline) \
-    X(dispatch,Dispatch) X(build_acceleration_structure,BuildAS) \
+    X(dispatch,Dispatch) X(draw,Draw) X(draw_indexed,DrawIndexed) X(build_acceleration_structure,BuildAS) \
     X(dispatch_rays,Rays) X(present,Present)
 // Called from ReShade's add-on manager, like its other built-in add-ons.
 void register_addon_rt_pass_probe() {
@@ -372,9 +361,10 @@ void register_addon_rt_pass_probe() {
     const auto settings=(folder/L"RTVegetation.ini");
     const auto bm = ERBatchControl(GetPrivateProfileIntW(L"Settings",L"BatchMode",2,settings.c_str()));
     const auto bopt = ERBatchBarrierOpt(GetPrivateProfileIntW(L"Settings",L"BarrierOpt",2,settings.c_str()));
-    const auto coal = ERBatchCoalesce(GetPrivateProfileIntW(L"Settings",L"CoalesceSubmits",2,settings.c_str()));
+    const auto coal = ERBatchCoalesce(GetPrivateProfileIntW(L"Settings",L"CoalesceSubmits",1,settings.c_str()));
     const auto aov = ERBatchAnimOverlap(GetPrivateProfileIntW(L"Settings",L"AnimOverlap",2,settings.c_str()));
     const auto comp = ERBatchCompactStatic(GetPrivateProfileIntW(L"Settings",L"CompactStaticBLAS",1,settings.c_str()));
+    compact_enabled_at_startup = (comp != 0);
     const auto ablas = ERBatchAsyncBlas(GetPrivateProfileIntW(L"Settings",L"AsyncBLAS",1,settings.c_str()));
     const auto configured=GetPrivateProfileIntW(L"Settings",L"UpdateInterval",1,settings.c_str());
     interval=configured>=1 && configured<=4?configured:1;
@@ -390,7 +380,6 @@ void register_addon_rt_pass_probe() {
 #undef ON
 }
 void unregister_addon_rt_pass_probe() {
-    SetDrawHooks(false);
 #define OFF(event,fn) reshade::unregister_event<reshade::addon_event::event>(fn);
     RT_PASS_PROBE_EVENTS(OFF)
 #undef OFF

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Experimental, conservative batching of independent in-place vegetation refits.
-// All original barriers remain. Unknown commands flush before executing.
+// Experimental D3D12 RT refit batching, animation compute barrier overlap,
+// async compute BLAS refits, barrier/submit optimization, and static BLAS compaction.
 #include "er_batch.hpp"
 #include "er_scratch_policy.hpp"
 #ifdef ER_BATCH_STANDALONE
@@ -39,9 +39,10 @@ std::atomic<uint64_t> flush_transition{0},flush_alias{0},flush_dispatch{0},flush
 std::atomic<uint64_t> elided_barriers{0},merged_barrier_calls{0},skipped_empty_cls{0},coalesced_submits{0},emitted_submits{0};
 std::atomic<uint64_t> anim_held_post{0},anim_elided_pre{0},anim_elided_uav{0};
 std::atomic<uint64_t> compact_queued{0},compact_done{0},compact_orig_kib{0},compact_new_kib{0};
-std::atomic<uint64_t> async_blas_batches{0},async_blas_builds{0},async_blas_waits{0};
+std::atomic<uint64_t> async_blas_batches{0},async_blas_builds{0},async_blas_waits{0},async_blas_dropped{0};
 std::atomic<uint64_t> uav_barriers_seen{0},uav_after_blas_seen{0};
 std::atomic<uint64_t> async_inflight_atomic{0};
+std::atomic<uint32_t> compact_pending_count{0};
 std::atomic<uint64_t> live_frame{0},trace_frame{0};
 std::mutex trace_mutex;
 std::string trace_path;
@@ -99,6 +100,7 @@ ID3D12Device *compact_device = nullptr;
 ComPtr<ID3D12Resource> compact_size_uav;
 ComPtr<ID3D12Resource> compact_size_rb;
 ComPtr<ID3D12Resource> compact_temp_as;
+std::vector<ComPtr<ID3D12Resource>> compact_temp_retired;
 uint64_t compact_temp_bytes = 0;
 uint32_t compact_next_slot = 0;
 std::vector<compact_entry> compact_pending;
@@ -107,6 +109,9 @@ bool ensure_compact_buffers(ID3D12Device *dev) {
     if (compact_size_uav && compact_size_rb && compact_device == dev) return true;
     if (!dev) return false;
     compact_device = dev;
+    compact_temp_as.Reset();
+    compact_temp_retired.clear();
+    compact_temp_bytes = 0;
     D3D12_HEAP_PROPERTIES hp_def = {}; hp_def.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_HEAP_PROPERTIES hp_rb = {}; hp_rb.Type = D3D12_HEAP_TYPE_READBACK;
     D3D12_RESOURCE_DESC rd = {};
@@ -124,20 +129,34 @@ bool ensure_compact_buffers(ID3D12Device *dev) {
 }
 
 bool ensure_compact_temp(ID3D12Device *dev, uint64_t bytes) {
-    bytes = align256(std::max<uint64_t>(bytes, 4ull << 20));
-    if (compact_temp_as && compact_temp_bytes >= bytes && compact_device == dev) return true;
     if (!dev || bytes > (64ull << 20)) return false;
+    uint64_t cls = 4ull << 20;
+    while (cls < bytes && cls < (64ull << 20)) cls <<= 1;
+    if (cls < bytes) return false;
+    if (compact_temp_as && compact_temp_bytes >= cls && compact_device == dev) return true;
     D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC rd = {};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = bytes;
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = cls;
     rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     ComPtr<ID3D12Resource> tmp;
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&tmp))))
         return false;
+    // Keep outgrown temp buffers alive so recorded/in-flight COMPACT/CLONE commands never hit freed GPUVA.
+    if (compact_temp_as && compact_device == dev) compact_temp_retired.push_back(std::move(compact_temp_as));
     compact_temp_as = std::move(tmp);
-    compact_temp_bytes = bytes;
+    compact_temp_bytes = cls;
     return true;
+}
+
+void invalidate_compact_va(uint64_t dest_va) {
+    if (!dest_va || compact_pending_count.load(std::memory_order_relaxed) == 0) return;
+    std::lock_guard lk(compact_mutex);
+    compact_pending.erase(std::remove_if(compact_pending.begin(), compact_pending.end(),
+        [dest_va](const compact_entry &e) {
+            return dest_va >= e.dest_va && dest_va < e.dest_va + e.orig_bytes;
+        }), compact_pending.end());
+    compact_pending_count.store(static_cast<uint32_t>(compact_pending.size()), std::memory_order_relaxed);
 }
 
 bool is_compactable_static_blas(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &in) {
@@ -149,9 +168,9 @@ bool is_compactable_static_blas(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCT
 }
 
 // Async Compute Mega-Batch BLAS Refit state.
-// Offloads deferred per-list BLAS refits from the 8 Direct animation lists onto a
+// Offloads deferred per-list BLAS refits from direct animation command lists onto a
 // dedicated D3D12_COMMAND_LIST_TYPE_COMPUTE queue in one mega-batch, overlapping
-// BLAS refits with Present + Shadow Maps + G-Buffer before TLAS build.
+// BLAS refits with independent direct-queue graphics work ahead of RT consumers.
 constexpr uint32_t kAsyncSlots = 4;
 struct async_slot {
     ComPtr<ID3D12CommandAllocator> alloc;
@@ -167,6 +186,7 @@ HANDLE async_event = nullptr;
 uint64_t anim_fence_val = 0;
 uint64_t async_fence_val = 0;
 uint64_t async_inflight_val = 0;
+std::unordered_map<ID3D12CommandQueue*, uint64_t> async_queue_waited;
 uint32_t async_slot_cursor = 0;
 async_slot async_slots[kAsyncSlots];
 ComPtr<ID3D12Resource> async_scratch_buf;
@@ -182,8 +202,8 @@ void wait_async_fence(uint64_t target) {
     }
 }
 
-bool ensure_async_compute(ID3D12Device *dev, uint64_t want_scratch) {
-    if (!dev) return false;
+bool ensure_async_compute(ID3D12Device *dev, uint64_t want_scratch, uint64_t min_single_scratch) {
+    if (!dev || min_single_scratch > max_arena) return false;
     if (async_init_failed && async_device == dev) return false;
     if (!async_queue || async_device != dev) {
         if (async_done_fence && async_fence_val > 0) wait_async_fence(async_fence_val);
@@ -191,7 +211,9 @@ bool ensure_async_compute(ID3D12Device *dev, uint64_t want_scratch) {
         async_init_failed = false;
         async_queue.Reset(); anim_done_fence.Reset(); async_done_fence.Reset();
         async_scratch_buf.Reset(); async_scratch_bytes = 0;
-        anim_fence_val = 0; async_fence_val = 0; async_inflight_val = 0; async_inflight_atomic.store(0, std::memory_order_relaxed); async_slot_cursor = 0;
+        anim_fence_val = 0; async_fence_val = 0; async_inflight_val = 0;
+        async_queue_waited.clear();
+        async_inflight_atomic.store(0, std::memory_order_relaxed); async_slot_cursor = 0;
         for (auto &s : async_slots) { s.alloc.Reset(); s.cl4.Reset(); s.fence_val = 0; }
         D3D12_COMMAND_QUEUE_DESC qd = {};
         qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
@@ -221,13 +243,17 @@ bool ensure_async_compute(ID3D12Device *dev, uint64_t want_scratch) {
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         ComPtr<ID3D12Resource> nb;
         if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&nb)))) {
-            return async_scratch_buf != nullptr;
+            if (!async_scratch_buf || async_scratch_bytes < min_single_scratch) {
+                async_init_failed = true;
+                return false;
+            }
+            return true;
         }
         nb->SetName(L"ER async BLAS scratch");
         async_scratch_buf = std::move(nb);
         async_scratch_bytes = target_sz;
     }
-    return true;
+    return async_scratch_bytes >= min_single_scratch;
 }
 }
 struct arena {
@@ -294,6 +320,7 @@ void forget_resource(ID3D12Resource*r){
         std::lock_guard lock(compact_mutex);
         compact_pending.erase(std::remove_if(compact_pending.begin(), compact_pending.end(),
             [r](const compact_entry &e) { return e.res == r; }), compact_pending.end());
+        compact_pending_count.store(static_cast<uint32_t>(compact_pending.size()), std::memory_order_relaxed);
     }
     std::lock_guard lock(allocation_mutex);auto it=allocations.find(r);if(it==allocations.end())return;
     const auto item=it->second;
@@ -320,7 +347,7 @@ struct state::impl {
     ID3D12GraphicsCommandList *native=nullptr;
     ComPtr<ID3D12Device5> dxr;
     ComPtr<ID3D12GraphicsCommandList7> cl7;
-    bool cl7_checked=false;
+    bool cl7_checked=false,enhanced_barriers_ok=false;
     uint64_t id=++list_ids;
     bool safe_shader=false,eligible=false,disabled=false,has_work=false,last_was_safe_dispatch=false;
     bool rt_consumer=false,anim_dispatch=false,last_was_blas=false;
@@ -449,7 +476,7 @@ struct state::impl {
 };
 state::state():p(std::make_unique<impl>()){}
 state::~state()=default;
-void state::init(reshade::d3d12::device_impl*d,ID3D12GraphicsCommandList*n){p->device=d;p->native=n;p->cl7.Reset();p->cl7_checked=false;}
+void state::init(reshade::d3d12::device_impl*d,ID3D12GraphicsCommandList*n){p->device=d;p->native=n;p->cl7.Reset();p->cl7_checked=false;p->enhanced_barriers_ok=false;}
 void state::tag(unsigned flags){if(flags&0x100)p->eligible=(flags&1)!=0;else p->safe_shader=(flags&1)!=0;}
 void state::reset(){
     if(p->queued_submits.load(std::memory_order_acquire)>0)flush_all_queues();
@@ -464,7 +491,6 @@ bool state::empty()const{
 bool state::has_rt_consumer()const{return p->rt_consumer;}
 bool state::has_async_builds()const{return !p->async_pending.empty();}
 bool state::has_anim_dispatch()const{return p->anim_dispatch;}
-void *state::internal_impl()const{return p.get();}
 void state::track_queued(int delta){
     if(delta>0)p->queued_submits.fetch_add(static_cast<uint32_t>(delta),std::memory_order_release);
     else if(delta<0)p->queued_submits.fetch_sub(static_cast<uint32_t>(-delta),std::memory_order_release);
@@ -473,7 +499,7 @@ std::vector<std::shared_ptr<arena>> state::scratch()const{
     auto all=p->retired;if(p->scratch)all.push_back(p->scratch);return all;
 }
 void state::on_dispatch_rays(){
-    if(!p->pending.empty() || !p->held_post_anim.empty()) flush("DispatchRays");
+    if(!p->pending.empty() || !p->held_post_anim.empty()) flush_internal("DispatchRays", false);
     if(barrier_opt.load(std::memory_order_relaxed) >= 2) p->flush_barriers_keep_rt_enter(nullptr, nullptr, false);
     else p->flush_barriers_only();
     p->last_was_safe_dispatch = false;
@@ -484,9 +510,14 @@ void state::on_dispatch_rays(){
 void state::flush(const char *reason) {
     const bool is_close = reason && std::strcmp(reason,"Close")==0;
     if(reason && (std::strcmp(reason,"CopyRaytracingAccelerationStructure")==0 ||
-                  std::strcmp(reason,"EmitRaytracingAccelerationStructurePostbuildInfo")==0)) {
+                  std::strcmp(reason,"EmitRaytracingAccelerationStructurePostbuildInfo")==0 ||
+                  std::strcmp(reason,"ExecuteIndirect")==0)) {
         p->rt_consumer = true;
     }
+    flush_internal(reason, !is_close);
+}
+void state::flush_internal(const char *reason, bool external_work) {
+    const bool is_close = reason && std::strcmp(reason,"Close")==0;
     p->last_was_safe_dispatch = false;
     if(!p->held_post_anim.empty()) {
         p->flush_barriers_only();
@@ -510,7 +541,7 @@ void state::flush(const char *reason) {
                 p->has_work = true;
             } else {
                 // Input animation writes are complete before builds; all builds have
-                // disjoint scratch and destinations. Retain every original barrier too.
+                // disjoint scratch and destinations.
                 D3D12_RESOURCE_BARRIER b={};b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 p->native->ResourceBarrier(1,&b);
                 for(auto&r:p->pending) {
@@ -529,40 +560,34 @@ void state::flush(const char *reason) {
     }
     if(is_close) {
         p->flush_barriers_only();
-    }
-    else if(reason && std::strcmp(reason,"transition")!=0 && std::strcmp(reason,"alias")!=0 &&
-            std::strcmp(reason,"dispatch")!=0 && std::strcmp(reason,"conflict")!=0 &&
-            std::strcmp(reason,"mode")!=0 && std::strcmp(reason,"capacity")!=0 &&
-            std::strcmp(reason,"noncandidate")!=0 && std::strcmp(reason,"postbuild")!=0 &&
-            std::strcmp(reason,"inputs")!=0 && std::strcmp(reason,"layout")!=0 &&
-            std::strcmp(reason,"geometry")!=0 && std::strcmp(reason,"format")!=0 &&
-            std::strcmp(reason,"resource")!=0 && std::strcmp(reason,"transform")!=0 &&
-            std::strcmp(reason,"no_dxr")!=0 && std::strcmp(reason,"size")!=0 &&
-            std::strcmp(reason,"self_overlap")!=0 && std::strcmp(reason,"allocation")!=0) {
+    } else if(external_work) {
         p->last_was_blas = false;
         p->mark_work();
     }
 }
 void state::flush_copy_buffer(ID3D12Resource *dst, ID3D12Resource *src) {
-    if(!p->pending.empty()) flush("CopyBufferRegion");
+    if(!p->pending.empty() || !p->held_post_anim.empty()) flush_internal("CopyBufferRegion", false);
+    p->last_was_safe_dispatch = false;
     p->last_was_blas = false;
     p->flush_barriers_keep_rt_enter(dst, src, true);
     p->has_work = true;
 }
 void state::flush_copy_texture(ID3D12Resource *dst, ID3D12Resource *src) {
-    if(!p->pending.empty() || !p->held_post_anim.empty()) flush("CopyTextureRegion");
+    if(!p->pending.empty() || !p->held_post_anim.empty()) flush_internal("CopyTextureRegion", false);
+    p->last_was_safe_dispatch = false;
     p->last_was_blas = false;
     if(barrier_opt.load(std::memory_order_relaxed) >= 2) p->flush_barriers_keep_rt_enter(dst, src, false);
     else p->flush_barriers_only();
     p->has_work = true;
 }
-void state::disable(const char*reason){p->flush_barriers_only();flush(reason);p->disabled=true;p->has_work=true;}
+void state::disable(const char*reason){p->flush_barriers_only();flush_internal(reason, true);p->disabled=true;p->has_work=true;}
 void state::dispatch(){
     trace(p->id,"dispatch",p->safe_shader);
     p->last_was_blas = false;
-    if(p->changed_aliases())flush("alias");
-    if(!p->safe_shader || (mode.load(std::memory_order_relaxed)!=p->pending_mode && !p->pending.empty()))flush("dispatch");
+    if(p->changed_aliases())flush_internal("alias", false);
+    if(!p->safe_shader || (mode.load(std::memory_order_relaxed)!=p->pending_mode && !p->pending.empty()))flush_internal("dispatch", false);
     if(p->safe_shader) p->anim_dispatch = true;
+    else p->rt_consumer = true; // Unverified compute may read an acceleration structure (RayQuery).
     p->last_was_safe_dispatch = p->safe_shader;
     if(barrier_opt.load(std::memory_order_relaxed) >= 2) p->flush_barriers_keep_rt_enter(nullptr, nullptr, false);
     else p->flush_barriers_only();
@@ -572,8 +597,8 @@ void state::dispatch(){
     // which the native pre-barrier path observes and flushes beforehand.
 }
 bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
-    if(p->changed_aliases())flush("alias");
-    if(!p->pending.empty() && mode.load(std::memory_order_relaxed)!=p->pending_mode)flush("mode");
+    if(p->changed_aliases())flush_internal("alias", false);
+    if(!p->pending.empty() && mode.load(std::memory_order_relaxed)!=p->pending_mode)flush_internal("mode", false);
     // Lightweight UAV barrier telemetry (replaces ReShade addon_event::barrier conversion loop).
     for(UINT i = 0; i < count; ++i) {
         if(b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
@@ -581,13 +606,15 @@ bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
             if(p->last_was_blas) uav_after_blas_seen.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    const bool ao = (anim_overlap.load(std::memory_order_relaxed) != 0) && (mode.load(std::memory_order_relaxed) == 2) && !p->disabled;
+    const unsigned ao_mode = anim_overlap.load(std::memory_order_relaxed);
+    const bool ao = (ao_mode != 0) && (mode.load(std::memory_order_relaxed) == 2) && !p->disabled;
     const bool in_anim_run = ao && (!p->pending.empty() || !p->held_post_anim.empty());
     // Fast-path animation overlap handling inside a verified batched animation run:
     // 1) Drop UAV barriers that only order deferred BLAS dest or game's scratch.
     // 2) Hold post-animation UAV -> read transitions until flush().
-    // 3) Replace/elide redundant per-object read -> UAV transitions on objects #2..#N
-    //    within the same run (object #1 already drained all non-compute readers).
+    // 3) In mode 2, issue Enhanced Barriers (SyncBefore=NONE, AccessBefore=NO_ACCESS)
+    //    for per-object read -> UAV transitions on objects #2..#N within the same run
+    //    (object #1 already drained all non-compute readers).
     if(ao && count > 0) {
         auto is_read_state = [](D3D12_RESOURCE_STATES s) {
             constexpr D3D12_RESOURCE_STATES read_mask =
@@ -606,7 +633,7 @@ bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
         };
         bool all_uav_deferred = in_anim_run;
         bool all_post_anim = p->last_was_safe_dispatch;
-        bool all_pre_anim = in_anim_run;
+        bool all_pre_anim = in_anim_run && (ao_mode == 2);
         for(UINT i = 0; i < count; ++i) {
             const auto &bar = b[i];
             if(all_uav_deferred) {
@@ -650,39 +677,45 @@ bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
             return true;
         }
         if(all_pre_anim) {
-            if(anim_overlap.load(std::memory_order_relaxed) == 2) {
-                if(!p->cl7_checked) {
-                    p->cl7_checked = true;
-                    p->native->QueryInterface(IID_PPV_ARGS(&p->cl7));
-                }
-                if(p->cl7 && count <= 16) {
-                    D3D12_BUFFER_BARRIER bbs[16];
-                    for(UINT i = 0; i < count; ++i) {
-                        bbs[i].SyncBefore = D3D12_BARRIER_SYNC_NONE;
-                        bbs[i].SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
-                        bbs[i].AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
-                        bbs[i].AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
-                        bbs[i].pResource = b[i].Transition.pResource;
-                        bbs[i].Offset = 0;
-                        bbs[i].Size = UINT64_MAX;
+            if(!p->cl7_checked) {
+                p->cl7_checked = true;
+                p->enhanced_barriers_ok = false;
+                if(p->device) {
+                    auto *dev = reinterpret_cast<ID3D12Device*>(p->device->get_native());
+                    D3D12_FEATURE_DATA_D3D12_OPTIONS12 opt12 = {};
+                    if(dev && SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &opt12, sizeof(opt12))) &&
+                       opt12.EnhancedBarriersSupported &&
+                       SUCCEEDED(p->native->QueryInterface(IID_PPV_ARGS(&p->cl7)))) {
+                        p->enhanced_barriers_ok = true;
                     }
-                    D3D12_BARRIER_GROUP grp = {};
-                    grp.Type = D3D12_BARRIER_TYPE_BUFFER;
-                    grp.NumBarriers = count;
-                    grp.pBufferBarriers = bbs;
-                    p->cl7->Barrier(1, &grp);
-                    anim_elided_pre += count;
-                    return true;
                 }
             }
-            anim_elided_pre += count;
-            return true;
+            if(p->enhanced_barriers_ok && p->cl7 && count <= 16) {
+                D3D12_BUFFER_BARRIER bbs[16];
+                for(UINT i = 0; i < count; ++i) {
+                    bbs[i].SyncBefore = D3D12_BARRIER_SYNC_NONE;
+                    bbs[i].SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+                    bbs[i].AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
+                    bbs[i].AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+                    bbs[i].pResource = b[i].Transition.pResource;
+                    bbs[i].Offset = 0;
+                    bbs[i].Size = UINT64_MAX;
+                }
+                D3D12_BARRIER_GROUP grp = {};
+                grp.Type = D3D12_BARRIER_TYPE_BUFFER;
+                grp.NumBarriers = count;
+                grp.pBufferBarriers = bbs;
+                p->cl7->Barrier(1, &grp);
+                anim_elided_pre += count;
+                return true;
+            }
+            // Enhanced barriers unavailable or count > 16: preserve original barrier.
         }
     }
     bool has_non_plain_trans = false;
     for(UINT i=0;i<count;++i){
         const auto&bar=b[i];
-        if(bar.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING){has_non_plain_trans=true;trace(p->id,"alias");flush("alias");}
+        if(bar.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING){has_non_plain_trans=true;trace(p->id,"alias");flush_internal("alias", false);}
         else if(bar.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION){
             if(bar.Flags!=D3D12_RESOURCE_BARRIER_FLAG_NONE) has_non_plain_trans=true;
             trace(p->id,"transition",reinterpret_cast<uint64_t>(bar.Transition.pResource),bar.Transition.StateBefore,bar.Transition.StateAfter);
@@ -693,10 +726,10 @@ bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
                 for(uint32_t k=0;k<r.read_count;++k) hit|=rd[k].resource==bar.Transition.pResource;
                 if(hit)break;
             }
-            if(hit)flush("transition");
+            if(hit)flush_internal("transition", false);
         } else {
             has_non_plain_trans=true;trace(p->id,"uav",reinterpret_cast<uint64_t>(bar.UAV.pResource));
-            if(bar.UAV.pResource && p->is_held_post_anim(bar.UAV.pResource)) flush("transition");
+            if(bar.UAV.pResource && p->is_held_post_anim(bar.UAV.pResource)) flush_internal("transition", false);
         }
     }
     if(barrier_opt.load(std::memory_order_relaxed)==0 || p->disabled) {
@@ -812,21 +845,24 @@ bool state::build(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*d,UIN
     else p->flush_barriers_only();
     p->has_work = true;
     p->last_was_blas = (d && d->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL);
-    if(p->changed_aliases())flush("alias");
+    if(p->last_was_blas && d->DestAccelerationStructureData) {
+        invalidate_compact_va(d->DestAccelerationStructureData);
+    }
+    if(p->changed_aliases())flush_internal("alias", false);
     const unsigned current=mode.load(std::memory_order_relaxed);const bool eligible=p->eligible;p->eligible=false;
-    if(current!=p->pending_mode)flush("mode");
+    if(current!=p->pending_mode)flush_internal("mode", false);
     if(!current){ p->rt_consumer = true; return false; }
     if(!d || !eligible || p->disabled || p->native->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT ||
        d->Inputs.Type!=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL ||
        !(d->Inputs.Flags&D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) ||
        !d->SourceAccelerationStructureData || d->SourceAccelerationStructureData!=d->DestAccelerationStructureData) {
-        ++reject_mode;flush("noncandidate");
+        ++reject_mode;flush_internal("noncandidate", false);
         p->rt_consumer = true;
         // In-place static BLAS compaction hook (outside refit batching):
         if(d && !p->disabled && p->native->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             auto *dev = reinterpret_cast<ID3D12Device*>(p->device->get_native());
             if(d->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
-                if(compact_static.load(std::memory_order_relaxed) != 0) {
+                if(compact_static.load(std::memory_order_relaxed) != 0 && compact_pending_count.load(std::memory_order_relaxed) > 0) {
                 // Safe sync point right before TLAS build: process up to 4 ready static BLAS compactions!
                 std::lock_guard lk(compact_mutex);
                 const uint64_t now = live_frame.load(std::memory_order_relaxed);
@@ -883,14 +919,16 @@ bool state::build(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*d,UIN
                                 ++it;
                             }
                         }
+                        compact_pending_count.store(static_cast<uint32_t>(compact_pending.size()), std::memory_order_relaxed);
                         D3D12_RANGE wr = {0, 0};
                         compact_size_rb->Unmap(0, &wr);
                     }
                 }
                 } // end compact_static
-            } else if(compact_static.load(std::memory_order_relaxed) != 0 && post_count == 0 && is_compactable_static_blas(d->Inputs) && d->DestAccelerationStructureData) {
-                reshade::api::resource dr{}; uint64_t doff = 0;
-                if(p->device->resolve_gpu_address(d->DestAccelerationStructureData, &dr, &doff)) {
+            } else if(compact_static.load(std::memory_order_relaxed) != 0 && post_count == 0 && is_compactable_static_blas(d->Inputs) && d->DestAccelerationStructureData && d->ScratchAccelerationStructureData) {
+                reshade::api::resource dr{}, sr{}; uint64_t doff = 0, soff = 0;
+                if(p->device->resolve_gpu_address(d->DestAccelerationStructureData, &dr, &doff) &&
+                   p->device->resolve_gpu_address(d->ScratchAccelerationStructureData, &sr, &soff)) {
                     if(!p->dxr) dev->QueryInterface(IID_PPV_ARGS(&p->dxr));
                     std::lock_guard lk(compact_mutex);
                     if(p->dxr && ensure_compact_buffers(dev) && compact_pending.size() < kCompactSlots - 16) {
@@ -899,13 +937,17 @@ bool state::build(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*d,UIN
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info = {};
                         p->dxr->GetRaytracingAccelerationStructurePrebuildInfo(&mod.Inputs, &info);
                         auto *res = reinterpret_cast<ID3D12Resource*>(dr.handle);
-                        if(info.ResultDataMaxSizeInBytes > 0 && doff + info.ResultDataMaxSizeInBytes <= res->GetDesc().Width) {
+                        auto *sres = reinterpret_cast<ID3D12Resource*>(sr.handle);
+                        if(info.ResultDataMaxSizeInBytes > 0 &&
+                           doff + info.ResultDataMaxSizeInBytes <= res->GetDesc().Width &&
+                           soff + info.ScratchDataSizeInBytes <= sres->GetDesc().Width) {
                             const uint32_t slot = compact_next_slot++ % kCompactSlots;
                             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC pb = {};
                             pb.DestBuffer = compact_size_uav->GetGPUVirtualAddress() + uint64_t(slot) * sizeof(uint64_t);
                             pb.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
                             static_cast<ID3D12GraphicsCommandList4*>(p->native)->BuildRaytracingAccelerationStructure(&mod, 1, &pb);
                             compact_pending.push_back({res, d->DestAccelerationStructureData, info.ResultDataMaxSizeInBytes, slot, live_frame.load(std::memory_order_relaxed), false, 0});
+                            compact_pending_count.store(static_cast<uint32_t>(compact_pending.size()), std::memory_order_relaxed);
                             ++compact_queued;
                             return true;
                         }
@@ -916,8 +958,8 @@ bool state::build(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*d,UIN
         return false;
     }
     ++candidates;
-    if(post_count){++reject_post;flush("postbuild");return false;}
-    if(!d->Inputs.NumDescs || d->Inputs.NumDescs>256){++reject_input;flush("inputs");return false;}
+    if(post_count){++reject_post;flush_internal("postbuild", false);return false;}
+    if(!d->Inputs.NumDescs || d->Inputs.NumDescs>256){++reject_input;flush_internal("inputs", false);return false;}
     impl::build_record record;record.desc=*d;
     {
         reshade::api::resource sr{}; uint64_t soff = 0;
@@ -925,26 +967,26 @@ bool state::build(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*d,UIN
             record.game_scratch = reinterpret_cast<ID3D12Resource*>(sr.handle);
     }
     for(UINT i=0;i<d->Inputs.NumDescs;++i){
-        if(d->Inputs.DescsLayout!=D3D12_ELEMENTS_LAYOUT_ARRAY && d->Inputs.DescsLayout!=D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS){++reject_input;flush("layout");return false;}
+        if(d->Inputs.DescsLayout!=D3D12_ELEMENTS_LAYOUT_ARRAY && d->Inputs.DescsLayout!=D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS){++reject_input;flush_internal("layout", false);return false;}
         auto g=d->Inputs.DescsLayout==D3D12_ELEMENTS_LAYOUT_ARRAY?d->Inputs.pGeometryDescs[i]:*d->Inputs.ppGeometryDescs[i];
-        if(g.Type!=D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES){++reject_input;flush("geometry");return false;}
+        if(g.Type!=D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES){++reject_input;flush_internal("geometry", false);return false;}
         const auto&t=g.Triangles;
         if(t.VertexFormat!=DXGI_FORMAT_R32G32B32_FLOAT || !t.VertexCount || t.VertexBuffer.StrideInBytes<12 || t.VertexBuffer.StrideInBytes>(1ull<<20) ||
-           (t.IndexCount && t.IndexFormat!=DXGI_FORMAT_R16_UINT && t.IndexFormat!=DXGI_FORMAT_R32_UINT)) {++reject_input;flush("format");return false;}
+           (t.IndexCount && t.IndexFormat!=DXGI_FORMAT_R16_UINT && t.IndexFormat!=DXGI_FORMAT_R32_UINT)) {++reject_input;flush_internal("format", false);return false;}
         region read;
         if(!p->resolve(t.VertexBuffer.StartAddress,uint64_t(t.VertexCount-1)*t.VertexBuffer.StrideInBytes+12,read)){
-            ++reject_resource;trace(p->id,"reject_vertex",t.VertexBuffer.StartAddress);flush("resource");return false;}
+            ++reject_resource;trace(p->id,"reject_vertex",t.VertexBuffer.StartAddress);flush_internal("resource", false);return false;}
         record.add_read(read);
         if(t.IndexCount){
             if(!p->resolve(t.IndexBuffer,uint64_t(t.IndexCount)*(t.IndexFormat==DXGI_FORMAT_R16_UINT?2:4),read)){
-                ++reject_resource;trace(p->id,"reject_index",t.IndexBuffer);flush("resource");return false;}
+                ++reject_resource;trace(p->id,"reject_index",t.IndexBuffer);flush_internal("resource", false);return false;}
             record.add_read(read);
         }
-        if(t.Transform3x4){if(!p->resolve(t.Transform3x4,48,read)){++reject_resource;flush("transform");return false;}record.add_read(read);}
+        if(t.Transform3x4){if(!p->resolve(t.Transform3x4,48,read)){++reject_resource;flush_internal("transform", false);return false;}record.add_read(read);}
         record.add_geom(g);
     }
     if(!p->dxr && FAILED(reinterpret_cast<ID3D12Device*>(p->device->get_native())->QueryInterface(IID_PPV_ARGS(&p->dxr)))){
-        ++reject_scratch;flush("no_dxr");return false;}
+        ++reject_scratch;flush_internal("no_dxr", false);return false;}
     auto inputs=d->Inputs;inputs.DescsLayout=D3D12_ELEMENTS_LAYOUT_ARRAY;inputs.pGeometryDescs=record.geom_data();
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes={};
     if(record.geom_count == 1) {
@@ -960,12 +1002,12 @@ bool state::build(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*d,UIN
         else {p->dxr->GetRaytracingAccelerationStructurePrebuildInfo(&inputs,&sizes);if(p->sizes.size()>4096)p->sizes.clear();p->sizes.emplace(std::move(key),sizes);}
     }
     const auto needed=align256(sizes.UpdateScratchDataSizeInBytes);
-    if(!needed || needed>max_arena || !sizes.ResultDataMaxSizeInBytes){++reject_scratch;flush("size");return false;}
+    if(!needed || needed>max_arena || !sizes.ResultDataMaxSizeInBytes){++reject_scratch;flush_internal("size", false);return false;}
     if(!p->resolve(d->DestAccelerationStructureData,sizes.ResultDataMaxSizeInBytes,record.write)){
-        ++reject_resource;trace(p->id,"reject_destination",d->DestAccelerationStructureData);flush("resource");return false;}
+        ++reject_resource;trace(p->id,"reject_destination",d->DestAccelerationStructureData);flush_internal("resource", false);return false;}
     {
         const auto *rd = record.reads_data();
-        for(uint32_t k=0;k<record.read_count;++k)if(overlap(record.write,rd[k])){++reject_input;flush("self_overlap");return false;}
+        for(uint32_t k=0;k<record.read_count;++k)if(overlap(record.write,rd[k])){++reject_input;flush_internal("self_overlap", false);return false;}
     }
     bool conflict=false;
     const auto *rec_rd = record.reads_data();
@@ -975,21 +1017,21 @@ bool state::build(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*d,UIN
         for(uint32_t k=0;k<other.read_count;++k)conflict|=overlap(ord[k],record.write);
         for(uint32_t k=0;k<record.read_count;++k)conflict|=overlap(rec_rd[k],other.write);
     }
-    if(conflict)flush("conflict");
-    if(p->pending.size()>=64)flush("capacity");
+    if(conflict)flush_internal("conflict", false);
+    if(p->pending.size()>=64)flush_internal("capacity", false);
     // Both modes follow the same sizing policy; audit mode only simulates the
     // arena, so its batch boundaries match batch mode when allocation succeeds.
     const uint64_t held=current==2?(p->scratch?p->scratch->size:0):p->simulated;
     uint64_t want=scratch_policy::arena_for(held,p->offset,needed);
-    if(!want){flush("capacity");want=scratch_policy::arena_for(held,0,needed);}
-    if(!want){++reject_scratch;flush("size");return false;}
+    if(!want){flush_internal("capacity", false);want=scratch_policy::arena_for(held,0,needed);}
+    if(!want){++reject_scratch;flush_internal("size", false);return false;}
     if(current!=2)p->simulated=want;
     else if(want!=held){
         auto next=acquire(reinterpret_cast<ID3D12Device*>(p->device->get_native()),want);
         // Could not grow: start a new batch in the current arena if the build fits.
-        if(!next && !p->pending.empty()){flush("capacity");if(held>=needed)want=held;}
+        if(!next && !p->pending.empty()){flush_internal("capacity", false);if(held>=needed)want=held;}
         if(want!=held){
-            if(!next){++reject_scratch;flush("allocation");return false;}
+            if(!next){++reject_scratch;flush_internal("allocation", false);return false;}
             // Queued builds keep their offsets in the larger arena. An arena
             // already used by a flushed batch stays with the list until reset.
             if(p->scratch && p->scratch_recorded)p->retired.push_back(std::move(p->scratch));
@@ -1001,6 +1043,14 @@ bool state::build(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*d,UIN
     p->pending.push_back(std::move(record));++accepted;
     return current==2;
 }
+struct async_access {
+    using build_record = state::impl::build_record;
+    static void take_builds(state *st, std::vector<build_record> &out) {
+        if(!st || st->p->async_pending.empty()) return;
+        for(auto &r : st->p->async_pending) out.push_back(std::move(r));
+        st->p->async_pending.clear();
+    }
+};
 bool scratch_idle(const std::shared_ptr<arena>&a){
     if(!a)return false;
     std::lock_guard lock(pool_mutex);
@@ -1011,25 +1061,27 @@ bool scratch_idle(const std::shared_ptr<arena>&a){
 void wait_async_on_queue(ID3D12CommandQueue *q) {
     std::lock_guard lk(async_mutex);
     if(async_inflight_val > 0 && async_done_fence) {
-        q->Wait(async_done_fence.Get(), async_inflight_val);
-        async_inflight_val = 0;
-        async_inflight_atomic.store(0, std::memory_order_release);
-        ++async_blas_waits;
+        auto &waited = async_queue_waited[q];
+        if(waited < async_inflight_val) {
+            q->Wait(async_done_fence.Get(), async_inflight_val);
+            waited = async_inflight_val;
+            ++async_blas_waits;
+        }
     }
 }
-void submit_async_blas_batch(ID3D12CommandQueue *q, std::vector<state::impl::build_record> &mega) {
+void submit_async_blas_batch(ID3D12CommandQueue *q, std::vector<async_access::build_record> &mega) {
     if(mega.empty()) return;
     std::lock_guard lk(async_mutex);
     ComPtr<ID3D12Device> dev;
-    if(FAILED(q->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return;
-    uint64_t total_scratch = 0;
-    for(const auto &r : mega) total_scratch += r.scratch_bytes;
-    if(!ensure_async_compute(dev.Get(), total_scratch)) return;
+    if(FAILED(q->GetDevice(IID_PPV_ARGS(&dev))) || !dev) { ++async_blas_dropped; return; }
+    uint64_t total_scratch = 0, max_single = 0;
+    for(const auto &r : mega) { total_scratch += r.scratch_bytes; if(r.scratch_bytes > max_single) max_single = r.scratch_bytes; }
+    if(!ensure_async_compute(dev.Get(), total_scratch, max_single)) { ++async_blas_dropped; return; }
     const uint64_t aval = ++anim_fence_val;
-    if(FAILED(q->Signal(anim_done_fence.Get(), aval))) return;
+    if(FAILED(q->Signal(anim_done_fence.Get(), aval))) { ++async_blas_dropped; return; }
     auto &slot = async_slots[async_slot_cursor++ % kAsyncSlots];
     if(slot.fence_val > 0) wait_async_fence(slot.fence_val);
-    if(FAILED(slot.alloc->Reset()) || FAILED(slot.cl4->Reset(slot.alloc.Get(), nullptr))) return;
+    if(FAILED(slot.alloc->Reset()) || FAILED(slot.cl4->Reset(slot.alloc.Get(), nullptr))) { ++async_blas_dropped; return; }
     D3D12_RESOURCE_BARRIER uav = {}; uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     const uint64_t scratch_base = async_scratch_buf->GetGPUVirtualAddress();
     uint64_t cur_off = 0;
@@ -1062,7 +1114,7 @@ void submit_async_blas_batch(ID3D12CommandQueue *q, std::vector<state::impl::bui
         cur_off += r.scratch_bytes;
     }
     slot.cl4->ResourceBarrier(1, &uav);
-    if(FAILED(slot.cl4->Close())) return;
+    if(FAILED(slot.cl4->Close())) { ++async_blas_dropped; return; }
     async_queue->Wait(anim_done_fence.Get(), aval);
     ID3D12CommandList *cls[1] = { slot.cl4.Get() };
     async_queue->ExecuteCommandLists(1, cls);
@@ -1070,9 +1122,12 @@ void submit_async_blas_batch(ID3D12CommandQueue *q, std::vector<state::impl::bui
     if(SUCCEEDED(async_queue->Signal(async_done_fence.Get(), bval))) {
         slot.fence_val = bval;
         async_inflight_val = bval;
+        async_queue_waited.clear();
         async_inflight_atomic.store(bval, std::memory_order_release);
         ++async_blas_batches;
         async_blas_builds += mega.size();
+    } else {
+        ++async_blas_dropped;
     }
 }
 void flush_queue_locked(ID3D12CommandQueue *q, pending_submit &ps) {
@@ -1082,14 +1137,10 @@ void flush_queue_locked(ID3D12CommandQueue *q, pending_submit &ps) {
         ps.has_async = false;
         return;
     }
-    std::vector<state::impl::build_record> mega;
+    std::vector<async_access::build_record> mega;
     if(ps.has_async) {
         for(auto *st : ps.states) {
-            if(st && st->has_async_builds()) {
-                auto *si = static_cast<state::impl*>(st->internal_impl());
-                for(auto &r : si->async_pending) mega.push_back(std::move(r));
-                si->async_pending.clear();
-            }
+            async_access::take_builds(st, mega);
         }
     }
     if(ps.call_count > 1) coalesced_submits += (ps.call_count - 1);
@@ -1152,15 +1203,22 @@ void execute_lists(ID3D12CommandQueue *q, UINT count, ID3D12CommandList *const *
     for(size_t i = 0; i < n_filtered; ++i) {
         state *st = filtered_states[i];
         const bool is_async = st && st->has_async_builds();
-        const bool needs_async_done = st && (st->has_rt_consumer() || st->has_anim_dispatch() || is_async);
-        // Once consecutive animation lists finish and a non-async list arrives, flush now to kick off Async Compute!
+        // Proxy-less lists (st == nullptr), RT consumers, unverified compute, and animation lists wait for in-flight async BLAS.
+        const bool needs_async_done = !st || st->has_rt_consumer() || st->has_anim_dispatch() || is_async;
+        // Once consecutive animation lists finish and a non-async list arrives, flush now to kick off Async Compute.
         if(ps.has_async && !is_async) {
             flush_queue_locked(q, ps);
         }
-        // Before any RT consumer or next frame's animation dispatch, submit preceding Shadow/G-Buffer lists and wait for Async BLAS!
         if(needs_async_done && async_inflight_atomic.load(std::memory_order_acquire) > 0) {
-            if(!ps.lists.empty()) flush_queue_locked(q, ps);
-            wait_async_on_queue(q);
+            bool need_wait = false;
+            {
+                std::lock_guard lk(async_mutex);
+                need_wait = (async_inflight_val > 0 && async_queue_waited[q] < async_inflight_val);
+            }
+            if(need_wait) {
+                if(!ps.lists.empty()) flush_queue_locked(q, ps);
+                wait_async_on_queue(q);
+            }
         }
         if(!ps.lists.empty() && ps.lists.size() >= 128) {
             flush_queue_locked(q, ps);
@@ -1249,7 +1307,8 @@ extern "C" __declspec(dllexport) void ERBatchStatus(char*buffer,unsigned capacit
      <<" compact_static="<<compact_static<<" compact_q="<<compact_queued<<" compact_done="<<compact_done
      <<" compact_orig_kib="<<compact_orig_kib<<" compact_new_kib="<<compact_new_kib
      <<" async_blas="<<async_blas<<" async_batches="<<async_blas_batches
-     <<" async_builds="<<async_blas_builds<<" async_waits="<<async_blas_waits;
+     <<" async_builds="<<async_blas_builds<<" async_waits="<<async_blas_waits
+     <<" async_dropped="<<async_blas_dropped;
     {std::lock_guard lock(pool_mutex);s<<" scratch_kib="<<pool_bytes/1024<<" scratch_arenas="<<pool.size();}
     if(capacity){const auto text=s.str();const auto n=std::min<size_t>(text.size(),capacity-1);std::memcpy(buffer,text.data(),n);buffer[n]=0;}
 }

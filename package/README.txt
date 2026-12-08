@@ -69,7 +69,7 @@ before launching:
   BatchMode=2
   BatchAllAnimation=1
   BarrierOpt=2
-  CoalesceSubmits=2
+  CoalesceSubmits=1
   AnimOverlap=2
   CompactStaticBLAS=1
   AsyncBLAS=1
@@ -80,19 +80,23 @@ vegetation's RT representation lag by one frame. BatchMode=2 enables batching;
 BatchAllAnimation=1 also batches refits after other animated meshes, such as
 characters; 0 limits batching to recognized vegetation as in 1.0.x. The
 two-frame schedule always applies to vegetation only.
-BarrierOpt=2 elides zero-work redundant resource transitions (including unused
-render-target/depth bookends around compute and ray-tracing passes) and merges
-adjacent barrier calls (1 limits elision to immediate pairs; 0 disables).
-CoalesceSubmits=2 skips completely empty command lists and coalesces adjacent
-ExecuteCommandLists submissions (1 skips empty lists only; 0 disables).
+BarrierOpt=2 elides zero-work redundant resource transitions across separate
+barrier calls and defers unused render-target/depth-write entries across
+compute, RT, copy, and unrelated UAV barriers, merging adjacent barrier calls
+(1 keeps deferred cancellation until the next work command without keeping
+RT/DSV transitions across compute/RT/copy; 0 disables).
+CoalesceSubmits=1 skips completely empty command lists while preserving all
+ExecuteCommandLists boundaries (2 also coalesces consecutive submissions,
+opt-in; 0 disables).
 AnimOverlap=2 overlaps consecutive animation compute dispatches in a batched
-run using D3D12 Enhanced Barriers (SyncBefore=NONE) and holds post-animation
-transitions until flush (0 disables).
+run using D3D12 Enhanced Barriers (SyncBefore=NONE, falling back to normal
+barriers if unsupported) and holds post-animation transitions until flush
+(1 elides pre-animation transitions without Enhanced Barriers; 0 disables).
 CompactStaticBLAS=1 compacts static PREFER_FAST_TRACE BLASes in-place to reduce
 BVH memory and L2 cache footprint without changing geometry or TLAS builds.
 AsyncBLAS=1 offloads deferred animation BLAS refits into a single mega-batch on
-a dedicated async compute queue, overlapping refits with shadow and G-buffer
-rendering before TLAS build (0 runs batched refits on the direct queue).
+a dedicated async compute queue, overlapping refits with independent direct-queue
+graphics work before RT consumers (0 runs batched refits on the direct queue).
 
 OPTIONAL RESHADE EFFECTS
 

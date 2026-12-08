@@ -85,7 +85,7 @@ int wmain(int argc, wchar_t** argv) {
             require(fn != nullptr && fn(99) == expected, msg);
         };
         check_export("ERBatchBarrierOpt", 2, "Built-in add-on did not read BarrierOpt=2");
-        check_export("ERBatchCoalesce", 2, "Built-in add-on did not read CoalesceSubmits=2");
+        check_export("ERBatchCoalesce", 1, "Built-in add-on did not read CoalesceSubmits=1");
         check_export("ERBatchAnimOverlap", 2, "Built-in add-on did not read AnimOverlap=2");
         check_export("ERBatchCompactStatic", 1, "Built-in add-on did not read CompactStaticBLAS=1");
         check_export("ERBatchAsyncBlas", 1, "Built-in add-on did not read AsyncBLAS=1");

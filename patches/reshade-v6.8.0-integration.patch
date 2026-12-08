@@ -514,6 +514,19 @@ index 2b5073e9..d2e08752 100644
  	return _orig->Wait(pFence, Value);
  }
  HRESULT STDMETHODCALLTYPE D3D12CommandQueue::GetTimestampFrequency(UINT64 *pFrequency)
+diff --git a/source/d3d12/d3d12_command_queue_downlevel.cpp b/source/d3d12/d3d12_command_queue_downlevel.cpp
+index 2a718f1c..0fc02e9f 100644
+--- a/source/d3d12/d3d12_command_queue_downlevel.cpp
++++ b/source/d3d12/d3d12_command_queue_downlevel.cpp
+@@ -63,6 +63,8 @@ HRESULT STDMETHODCALLTYPE D3D12CommandQueueDownlevel::Present(ID3D12GraphicsComm
+ {
+ 	assert(pSourceTex2D != nullptr);
+ 
++	er_batch::flush_all_queues();
++
+ 	// Synchronize access to this command queue while events are invoked and the immediate command list may be accessed
+ 	std::unique_lock<std::recursive_mutex> lock(_parent_queue->_mutex);
+ 
 diff --git a/source/d3d12/d3d12_device.cpp b/source/d3d12/d3d12_device.cpp
 index fab80ad3..7b95bfb1 100644
 --- a/source/d3d12/d3d12_device.cpp
@@ -602,6 +615,27 @@ index fab80ad3..7b95bfb1 100644
  		unregister_resource(resource);
  	});
  
+diff --git a/source/d3d12/d3d12_impl_command_list_immediate.cpp b/source/d3d12/d3d12_impl_command_list_immediate.cpp
+index 02dee6ac..e63de8d1 100644
+--- a/source/d3d12/d3d12_impl_command_list_immediate.cpp
++++ b/source/d3d12/d3d12_impl_command_list_immediate.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "d3d12_impl_device.hpp"
+ #include "d3d12_impl_command_list_immediate.hpp"
++#include "er_batch.hpp"
+ #include "d3d12_impl_type_convert.hpp"
+ #include "dll_log.hpp" // Include late to get 'hr_to_string' helper function
+ 
+@@ -124,6 +125,8 @@ bool reshade::d3d12::command_list_immediate_impl::flush(bool wait)
+ 		return true;
+ 	_has_commands = false;
+ 
++	er_batch::flush_queue(_parent_queue);
++
+ 	_current_root_signature[0] = nullptr;
+ 	_current_root_signature[1] = nullptr;
+ 	_current_descriptor_heaps[0] = nullptr;
 diff --git a/source/dll_main.cpp b/source/dll_main.cpp
 index f1652b49..47240f11 100644
 --- a/source/dll_main.cpp
@@ -620,7 +654,7 @@ index f1652b49..47240f11 100644
  			g_reshade_base_path = get_base_path(default_base_to_target_executable_path);
  
 diff --git a/source/dxgi/dxgi_swapchain.cpp b/source/dxgi/dxgi_swapchain.cpp
-index ce7d6acb..5a2cf1b1 100644
+index ce7d6acb..28af09ce 100644
 --- a/source/dxgi/dxgi_swapchain.cpp
 +++ b/source/dxgi/dxgi_swapchain.cpp
 @@ -4,6 +4,7 @@
@@ -637,5 +671,13 @@ index ce7d6acb..5a2cf1b1 100644
  {
 +	er_batch::flush_all_queues();
  	on_present(Flags);
+ 
+ 	assert(!g_in_dxgi_runtime);
+@@ -550,6 +552,7 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::Present1(UINT SyncInterval, UINT Presen
+ {
+ 	assert(_interface_version >= 1);
+ 
++	er_batch::flush_all_queues();
+ 	on_present(PresentFlags, pPresentParameters);
  
  	assert(!g_in_dxgi_runtime);
