@@ -47,8 +47,35 @@ GPU timestamps at this view: about 250 BLAS refits per frame (235 vegetation, 12
 
 Rejected experiments, measured the same way:
 
-- Holding post-animation transitions, dropping UAV barriers that only order queued builds, and issuing pre-animation transitions as enhanced barriers without compute sync: 96.5 vs 95.2 FPS (within noise). Vegetation animation dispatches went from only 1.10 to 1.02 ms, so their cost is shader work rather than barrier drains.
+- Holding post-animation transitions, dropping UAV barriers that only order queued builds, and issuing pre-animation transitions as enhanced barriers with `SyncBefore = VERTEX|PIXEL|RAYTRACING|AS_BUILD` (without compute sync): 96.5 vs 95.2 FPS (within noise). Vegetation animation dispatches went from only 1.10 to 1.02 ms because `SyncBefore = VERTEX|PIXEL|RAYTRACING|AS_BUILD` still drained the GPU command processor ~250 times per frame. (Later revisited with `SyncBefore = NONE, AccessBefore = NO_ACCESS` on objects #2..#N in `AnimOverlap=2`, which eliminated the drains and unlocked +8.6–9.5 FPS — see below.)
 - Rewriting refitted BLAS from `PREFER_FAST_BUILD` to `PREFER_FAST_TRACE`: 86.4 vs 95.3 FPS. Rays got 7% faster, but refits cost two to three times more.
 - The same rewrite for static BLAS had nothing to change: the game already builds all static BLAS with `PREFER_FAST_TRACE`.
 
 The standalone GPU test (`native_batch_test.exe`, published by CI) passed on the RTX 5090 under GE-Proton11-14 with vkd3d-proton. Arena right-sizing reduced scratch use at this view from 136 MiB to about 4 MiB, without changing FPS. Visual comparison of the character and vegetation with all-animation batching on and off showed no differences beyond normal motion. Long sessions and other areas were not tested.
+
+## Linux / Proton measurements (FPS expansion, official MSVC CI build)
+
+Platform: RTX 5090, Ryzen 7 9800X3D, Arch Linux, GE-Proton11-14 (vkd3d-proton), `VKD3D_CONFIG=no_descriptor_heap`, 3840×2160, RT Maximum, offline ME3 session on the same fixed outdoor view. End-to-end results below are from an ABAB benchmark using the official Windows x64 MSVC CI binary (`EldenRingRT.dll`, 0 `ReShade.log` errors), averaging 20-second steady-state segments after warmup:
+
+| Configuration | Average FPS | Delta vs stock | Delta vs 1.2.0 |
+| --- | ---: | ---: | ---: |
+| Stock / unbatched (`BatchMode=0`, all opt-outs off) | 66.7 | — | — |
+| 1.2.0 baseline (`BatchMode=2`, `BatchAllAnimation=1`) | 100.8 | +34.1 (+51.1%) | — |
+| Full defaults (`AnimOverlap=2`, `AsyncBLAS=1`, `BarrierOpt=2`, `CoalesceSubmits=1`, `CompactStaticBLAS=1`) | 112.6 | +45.9 (+68.8%) | +11.8 (+11.7%) |
+
+GPU timestamp breakdown at this view (1.2.0 baseline -> full defaults):
+
+- Animation compute (`CS_anim`, 517 dispatches): `0.980 ms` -> `0.248 ms` (via `AnimOverlap=2` removing ~250 per-object pre-animation barrier drains).
+- Deferred BLAS refits on Direct queue (`BLAS_update`): `0.432 ms` -> `0.080 ms` (offloaded to async compute queue via `AsyncBLAS=1`; 268 refits/frame in 1 mega-batch).
+- Ray tracing (`DispatchRays`): `2.379 ms` -> `2.248 ms` (static BLAS memory compacted from `~98.8 MiB` to `~39.6 MiB`, ~60% reduction across ~187 static BLASes via `CompactStaticBLAS=1`).
+- Barrier optimization & empty-list skipping: ~1,475 barriers elided/frame, ~677 barrier calls merged/frame, ~29 empty command lists skipped/frame.
+
+Isolated feature contributions do not sum linearly to +11.8 FPS because GPU saturation (~99% utilization, ~489 W) and overlapping pass latency compress combined gains (e.g., `AnimOverlap=2` alone yields +8.6–9.5 FPS, `AsyncBLAS=1` adds +2.5–3.1 FPS, `BarrierOpt=2` + empty-list skipping adds +1.7–1.9 FPS, and CPU hot-path cleanup adds +0.8–1.0 FPS).
+
+Visual verification: 4K screenshots captured across stock, 1.2.0, and full-default builds showed mean absolute per-channel pixel differences of `8.87–9.21` (out of 255), below the stock-vs-stock idle-motion floor (`9.60` from wind-animated foliage/particles). Command-stream inspection of Elden Ring's animation command lists confirmed 0 cross-dispatch output buffer reuse within animation batches.
+
+Additional rejected experiments during this work:
+
+- `CoalesceSubmits=2` as default: across ~6,400 frames it only coalesced ~0.06 submits/frame (while empty-list skipping alone eliminated ~29 lists/frame), so defaulting to mode `1` preserves the full FPS gain without altering D3D12 queue state-decay boundaries.
+- Deferring general `CopyBufferRegion` or non-animation compute barriers: risked subtle ordering hazards without measurable GPU-bound FPS gain.
+- Running `CompactStaticBLAS` on refitted dynamic BLASes: disallowed by D3D12 (`ALLOW_COMPACTION` is incompatible with `ALLOW_UPDATE` / dynamic refits).
