@@ -16,6 +16,12 @@
 #include <cstring>
 using Microsoft::WRL::ComPtr;
 extern "C" unsigned ERBatchControl(unsigned);
+extern "C" unsigned ERBatchBarrierOpt(unsigned);
+extern "C" unsigned ERBatchCoalesce(unsigned);
+extern "C" unsigned ERBatchAnimOverlap(unsigned);
+extern "C" unsigned ERBatchCompactStatic(unsigned);
+extern "C" unsigned ERBatchAsyncBlas(unsigned);
+extern "C" void ERBatchTick(uint64_t);
 extern "C" void ERBatchStatus(char*,unsigned);
 void check(HRESULT hr){if(FAILED(hr))throw std::runtime_error("D3D12 failure "+std::to_string(static_cast<unsigned>(hr)));}
 uint64_t aligned(uint64_t n){return (n+255)&~255ull;}
@@ -131,7 +137,7 @@ int main(){try{
     // its command-list lease must not make the in-flight scratch reusable.
     ComPtr<ID3D12Fence> gate;check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)));
     struct release_gate {ID3D12Fence*f;~release_gate(){f->Signal(1);}} gate_guard{gate.Get()};
-    // Bugs caught: 0, False positives: 0
+    // Bugs caught: 1, False positives: 0
     // Only the pool may own the arena once the list is reset; its fence
     // receipt alone must keep it in flight until the gate opens.
     update(0);batch.flush("Close");check(list->Close());
@@ -170,6 +176,187 @@ int main(){try{
         const std::string text(status);const auto at=text.find("scratch_kib=");
         if(at==std::string::npos || std::stoull(text.substr(at+12))>=8*1024)throw std::runtime_error("Scratch pool not right-sized: "+text);
         std::cout<<"PASS: scratch arenas sized to refit needs.\n";
+    }
+    auto stat_u64=[&](const char*key)->uint64_t{
+        char buf[2048];ERBatchStatus(buf,sizeof(buf));
+        const std::string s(buf);const std::string needle=std::string(" ")+key+"=";
+        const auto pos=s.find(needle);if(pos==std::string::npos)throw std::runtime_error("Missing stat "+std::string(key));
+        return std::stoull(s.substr(pos+needle.size()));
+    };
+    // Bugs caught: 0, False positives: 0
+    // BarrierOpt=2 must cancel zero-work A->B->A pairs, collapse A->B->C, and
+    // defer SRV->RTV transitions across unrelated CopyBufferRegion/Dispatch calls.
+    {
+        ERBatchBarrierOpt(2);
+        const uint64_t elided0=stat_u64("elided_barriers");
+        D3D12_HEAP_PROPERTIES hp={};hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td={};td.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;td.Width=64;td.Height=64;
+        td.DepthOrArraySize=1;td.MipLevels=1;td.Format=DXGI_FORMAT_R8G8B8A8_UNORM;td.SampleDesc.Count=1;
+        td.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ComPtr<ID3D12Resource> rt_tex;
+        check(device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&td,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,nullptr,IID_PPV_ARGS(&rt_tex)));
+        auto mk_trans=[](ID3D12Resource*r,D3D12_RESOURCE_STATES sb,D3D12_RESOURCE_STATES sa){
+            D3D12_RESOURCE_BARRIER b={};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource=r;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore=sb;b.Transition.StateAfter=sa;return b;};
+        const D3D12_RESOURCE_STATES all_srv=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        // 1) Pure A->B->A cancels completely, leaving list empty.
+        auto b1=mk_trans(rt_tex.Get(),all_srv,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        auto b2=mk_trans(rt_tex.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,all_srv);
+        if(!batch.barrier(1,&b1) || !batch.barrier(1,&b2))throw std::runtime_error("BarrierOpt did not absorb transition");
+        if(!batch.empty())throw std::runtime_error("Canceled A->B->A pair left list non-empty");
+        // 2) SRV->RTV deferred across unrelated CopyBufferRegion cancels against RTV->SRV.
+        auto copy_dst=buffer(device.Get(),256,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
+        if(!batch.barrier(1,&b1))throw std::runtime_error("BarrierOpt did not absorb deferred RTV enter");
+        batch.flush_copy_buffer(copy_dst.Get(),upload.Get());
+        list->CopyBufferRegion(copy_dst.Get(),0,upload.Get(),0,256);
+        if(!batch.barrier(1,&b2))throw std::runtime_error("BarrierOpt did not cancel RTV pair across CopyBufferRegion");
+        // 3) A->B->C collapses to A->C.
+        auto b3=mk_trans(rt_tex.Get(),all_srv,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        auto b4=mk_trans(rt_tex.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        auto b5=mk_trans(rt_tex.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,all_srv);
+        batch.barrier(1,&b3);batch.barrier(1,&b4);batch.barrier(1,&b5);
+        submit();
+        if(stat_u64("elided_barriers")<elided0+6)throw std::runtime_error("BarrierOpt did not record expected elisions");
+        ERBatchBarrierOpt(0);
+        std::cout<<"PASS: BarrierOpt=2 cancels A->B->A, collapses A->B->C, and defers SRV->RTV across CopyBufferRegion.\n";
+    }
+    // Bugs caught: 0, False positives: 0
+    // AnimOverlap=2 (Enhanced Barrier SyncBefore=NONE) must hold post-anim transitions,
+    // elide deferred BLAS UAV barriers, and produce byte-identical BLAS output.
+    {
+        ERBatchAnimOverlap(2);
+        const uint64_t held0=stat_u64("anim_held_post"),pre0=stat_u64("anim_elided_pre"),uav0=stat_u64("anim_elided_uav");
+        std::vector<ComPtr<ID3D12Resource>> anim_bufs;
+        for(unsigned i=0;i<4;++i){
+            anim_bufs.push_back(buffer(device.Get(),256,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        }
+        for(unsigned i=0;i<4;++i){
+            D3D12_RESOURCE_BARRIER pre={};pre.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            pre.Transition.pResource=anim_bufs[i].Get();pre.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            pre.Transition.StateBefore=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;pre.Transition.StateAfter=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            if(!batch.barrier(1,&pre))list->ResourceBarrier(1,&pre);
+            batch.tag(1);batch.dispatch();
+            D3D12_RESOURCE_BARRIER post=pre;std::swap(post.Transition.StateBefore,post.Transition.StateAfter);
+            if(!batch.barrier(1,&post))list->ResourceBarrier(1,&post);
+            update(i);
+            D3D12_RESOURCE_BARRIER ub={};ub.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;ub.UAV.pResource=result.Get();
+            if(!batch.barrier(1,&ub))list->ResourceBarrier(1,&ub);
+        }
+        auto aov_snap=snapshot();
+        if(reference!=aov_snap)throw std::runtime_error("AnimOverlap=2 serialized geometry mismatch");
+        if(stat_u64("anim_held_post")<held0+4 || stat_u64("anim_elided_pre")<pre0+3 || stat_u64("anim_elided_uav")<uav0+4)
+            throw std::runtime_error("AnimOverlap=2 counters did not advance as expected");
+        ERBatchAnimOverlap(0);
+        std::cout<<"PASS: AnimOverlap=2 Enhanced Barriers match serial BLAS byte-for-byte.\n";
+    }
+    // Bugs caught: 0, False positives: 0
+    // AsyncBLAS=1 + CoalesceSubmits=2 must offload deferred BLAS refits across multiple
+    // lists into one async compute mega-batch, skip empty command lists, fence-wait before
+    // CopyRaytracingAccelerationStructure, and match serial BLAS serialization byte-for-byte.
+    {
+        ERBatchCoalesce(2);
+        ERBatchAsyncBlas(1);
+        const uint64_t ab0=stat_u64("async_batches"),abld0=stat_u64("async_builds"),aw0=stat_u64("async_waits"),sk0=stat_u64("skipped_empty_cls");
+        // List 1: first half of BLAS updates.
+        for(unsigned i=0;i<count/2;++i){batch.tag(1);batch.dispatch();update(i);}
+        batch.flush("Close");check(list->Close());
+        if(!batch.has_async_builds())throw std::runtime_error("AsyncBLAS did not queue async builds on list 1");
+        // List 2: second half of BLAS updates.
+        check(second_allocator->Reset());check(second_list->Reset(second_allocator.Get(),nullptr));
+        for(unsigned i=count/2;i<count;++i){
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC d={};d.Inputs=inputs;
+            d.Inputs.Flags|=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+            d.SourceAccelerationStructureData=d.DestAccelerationStructureData=addresses[i];
+            d.ScratchAccelerationStructureData=scratch->GetGPUVirtualAddress();
+            second_batch.tag(1);second_batch.dispatch();second_batch.tag(0x101);
+            if(!second_batch.build(&d,0))throw std::runtime_error("AsyncBLAS list 2 refit not deferred");
+        }
+        second_batch.flush("Close");check(second_list->Close());
+        // List 3: completely empty list (must be skipped by CoalesceSubmits=2).
+        ComPtr<ID3D12CommandAllocator> empty_alloc;check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&empty_alloc)));
+        ComPtr<ID3D12GraphicsCommandList4> empty_list;check(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,empty_alloc.Get(),nullptr,IID_PPV_ARGS(&empty_list)));
+        er_batch::state empty_state;empty_state.init(&adapter_device,empty_list.Get());
+        empty_state.flush("Close");check(empty_list->Close());
+        // List 4: consumer list serializing BLASes (must trigger Direct->Wait(async_done_fence)).
+        ComPtr<ID3D12CommandAllocator> cons_alloc;check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&cons_alloc)));
+        ComPtr<ID3D12GraphicsCommandList4> cons_list;check(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,cons_alloc.Get(),nullptr,IID_PPV_ARGS(&cons_list)));
+        er_batch::state cons_state;cons_state.init(&adapter_device,cons_list.Get());
+        cons_list->CopyResource(serialized.Get(),zero.Get());
+        transition.Transition.pResource=serialized.Get();transition.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_DEST;transition.Transition.StateAfter=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        cons_list->ResourceBarrier(1,&transition);
+        for(unsigned i=0;i<count;++i){
+            cons_state.flush("CopyRaytracingAccelerationStructure");
+            cons_list->CopyRaytracingAccelerationStructure(serialized->GetGPUVirtualAddress()+offsets[i],addresses[i],D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE);
+        }
+        uav(cons_list.Get());transition.Transition.StateBefore=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;transition.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;cons_list->ResourceBarrier(1,&transition);
+        cons_list->CopyResource(readback.Get(),serialized.Get());
+        transition.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_SOURCE;transition.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_DEST;cons_list->ResourceBarrier(1,&transition);
+        cons_state.flush("Close");check(cons_list->Close());
+        ID3D12CommandList *cls[4]={list.Get(),second_list.Get(),empty_list.Get(),cons_list.Get()};
+        er_batch::state *sts[4]={&batch,&second_batch,&empty_state,&cons_state};
+        er_batch::execute_lists(queue.Get(),4,cls,sts,{});
+        er_batch::flush_queue(queue.Get());
+        check(queue->Signal(fence.Get(),++serial));check(fence->SetEventOnCompletion(serial,event));
+        if(WaitForSingleObject(event,10000)!=WAIT_OBJECT_0)throw std::runtime_error("AsyncBLAS fence timeout");
+        check(device->GetDeviceRemovedReason());
+        check(readback->Map(0,nullptr,&data));std::vector<unsigned char> async_bytes(total);std::memcpy(async_bytes.data(),data,total);readback->Unmap(0,nullptr);
+        if(reference!=async_bytes)throw std::runtime_error("AsyncBLAS serialized geometry mismatch");
+        if(stat_u64("async_batches")<ab0+1 || stat_u64("async_builds")<abld0+count || stat_u64("async_waits")<aw0+1 || stat_u64("skipped_empty_cls")<sk0+1)
+            throw std::runtime_error("AsyncBLAS/Coalesce counters did not advance as expected");
+        ERBatchAsyncBlas(0);
+        ERBatchCoalesce(0);
+        batch.reset();second_batch.reset();check(allocator->Reset());check(list->Reset(allocator.Get(),nullptr));
+        std::cout<<"PASS: AsyncBLAS=1 + CoalesceSubmits=2 mega-batch matches serial BLAS byte-for-byte.\n";
+    }
+    // Bugs caught: 0, False positives: 0
+    // CompactStaticBLAS=1 must inject ALLOW_COMPACTION in prebuild+build and compact
+    // static PREFER_FAST_TRACE BLASes in-place before TLAS build without errors.
+    {
+        ERBatchCompactStatic(1);
+        const uint64_t cq0=stat_u64("compact_q"),cd0=stat_u64("compact_done");
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS static_in={};
+        static_in.Type=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        static_in.Flags=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        static_in.DescsLayout=D3D12_ELEMENTS_LAYOUT_ARRAY;static_in.NumDescs=1;static_in.pGeometryDescs=&geometry;
+        auto pre_in=static_in;er_batch::adjust_prebuild_info(pre_in);
+        if((pre_in.Flags&D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION)==0)
+            throw std::runtime_error("adjust_prebuild_info did not add ALLOW_COMPACTION");
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sinfo={};
+        device->GetRaytracingAccelerationStructurePrebuildInfo(&pre_in,&sinfo);
+        auto static_blas=buffer(device.Get(),aligned(sinfo.ResultDataMaxSizeInBytes),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto static_scr=buffer(device.Get(),aligned(sinfo.ScratchDataSizeInBytes),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        adapter_device.buffers.push_back(static_blas.Get());
+        ERBatchTick(100);
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC bd={};bd.Inputs=static_in;
+        bd.DestAccelerationStructureData=static_blas->GetGPUVirtualAddress();
+        bd.ScratchAccelerationStructureData=static_scr->GetGPUVirtualAddress();
+        if(!batch.build(&bd,0))throw std::runtime_error("CompactStaticBLAS did not intercept static BLAS build");
+        submit();
+        if(stat_u64("compact_q")!=cq0+1)throw std::runtime_error("CompactStaticBLAS did not queue compaction");
+        // Trigger copy_size (frame+4) and compact+clone (frame+8) before a TLAS build.
+        D3D12_RAYTRACING_INSTANCE_DESC inst={};inst.Transform[0][0]=inst.Transform[1][1]=inst.Transform[2][2]=1.0f;
+        inst.InstanceMask=1;inst.AccelerationStructure=static_blas->GetGPUVirtualAddress();
+        auto inst_buf=buffer(device.Get(),sizeof(inst),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+        check(inst_buf->Map(0,nullptr,&data));std::memcpy(data,&inst,sizeof(inst));inst_buf->Unmap(0,nullptr);
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlas_in={};
+        tlas_in.Type=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;tlas_in.NumDescs=1;
+        tlas_in.DescsLayout=D3D12_ELEMENTS_LAYOUT_ARRAY;tlas_in.InstanceDescs=inst_buf->GetGPUVirtualAddress();
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO tinfo={};
+        device->GetRaytracingAccelerationStructurePrebuildInfo(&tlas_in,&tinfo);
+        auto tlas_buf=buffer(device.Get(),aligned(tinfo.ResultDataMaxSizeInBytes),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto tlas_scr=buffer(device.Get(),aligned(tinfo.ScratchDataSizeInBytes),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC td={};td.Inputs=tlas_in;
+        td.DestAccelerationStructureData=tlas_buf->GetGPUVirtualAddress();td.ScratchAccelerationStructureData=tlas_scr->GetGPUVirtualAddress();
+        for(uint64_t f : {105ull, 110ull}){
+            ERBatchTick(f);
+            if(!batch.build(&td,0))list->BuildRaytracingAccelerationStructure(&td,0,nullptr);
+            submit();
+        }
+        if(stat_u64("compact_done")<cd0+1)throw std::runtime_error("CompactStaticBLAS did not complete compaction");
+        er_batch::forget_resource(static_blas.Get());
+        ERBatchCompactStatic(0);
+        std::cout<<"PASS: CompactStaticBLAS=1 compacted static BLAS in-place before TLAS build.\n";
     }
     size_t errors=0;if(info){for(UINT64 i=0;i<info->GetNumStoredMessages();++i){SIZE_T size=0;info->GetMessage(i,nullptr,&size);std::vector<unsigned char> storage(size);auto*msg=reinterpret_cast<D3D12_MESSAGE*>(storage.data());
         info->GetMessage(i,msg,&size);if(msg->Severity<=D3D12_MESSAGE_SEVERITY_ERROR){++errors;std::cerr<<msg->pDescription<<"\n";}}}

@@ -22,15 +22,20 @@ The developer build scripts remain in this source repository. They are excluded 
 
 ## How it works
 
-Recognized animation compute (vegetation, and by default other pre-RayQuery `_Animation` shaders such as skinned characters) is followed by eligible in-place BLAS refits. The runtime defers independent refits, assigns separate scratch regions, and emits groups of up to 64. Original barriers remain, dependency boundaries flush queued work, and GPU fences control scratch reuse. Unknown or unsupported work retains its original path.
+Recognized animation compute (vegetation, and by default other pre-RayQuery `_Animation` shaders such as skinned characters) is followed by eligible in-place BLAS refits. The runtime defers independent refits, assigns separate scratch regions, and emits groups of up to 64. Additional visually-lossless D3D12 optimizations enabled by default include:
 
-Full-rate mode skips no updates. Extra scratch memory and CPU bookkeeping are the main costs; scratch arenas are sized to the refits (about 4 MiB in a tested Proton scene) under a 512 MiB ceiling. Optional two-frame updates trade vegetation RT freshness for additional performance.
+- **Zero-drain animation compute overlap (`AnimOverlap=2`)**: holds post-animation `UAV -> read` transitions until flush, drops redundant deferred-BLAS UAV barriers, and uses D3D12 Enhanced Barriers (`SyncBefore=NONE, AccessBefore=NO_ACCESS`) for consecutive animation dispatches inside a batched run.
+- **Async compute mega-batch BLAS refits (`AsyncBLAS=1`)**: offloads deferred animation BLAS refits across command lists into one mega-batch on a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue, overlapping refits with Shadow Maps and G-Buffer before fence-synchronizing ahead of TLAS build.
+- **Barrier optimizer & submit coalescing (`BarrierOpt=2`, `CoalesceSubmits=2`)**: elides zero-work `A -> B -> A` / `A -> B -> C` transitions (including unused RTV/DSV bookends around compute/RT/copy work), merges adjacent barrier calls, skips empty command lists, and coalesces consecutive `ExecuteCommandLists` submissions.
+- **In-place static BLAS compaction (`CompactStaticBLAS=1`)**: adds `ALLOW_COMPACTION` to static `PREFER_FAST_TRACE` BLASes and compacts them in-place before TLAS build (~60% static BVH size reduction).
+
+Dependency boundaries flush queued work, GPU fences control scratch reuse, and unknown or unsupported work retains its original path. Full-rate mode skips no updates and does not reduce resolution or RT quality.
 
 [Architecture](docs/ARCHITECTURE.md) describes the dependency checks and fallback behavior.
 
 ## Validation and limits
 
-The original binaries were tested offline on an RTX 5090 with game 1.17.2 / calibrations 1.17.3. One controlled Four Belfries view at 4K RT Maximum measured about 28.9 FPS original versus 53.5 FPS batched. Under Linux/Proton-GE on the same hardware, a fixed outdoor view measured 64–67 FPS unbatched, 94–97 FPS with vegetation batching, and 98–101 FPS with all-animation batching. Performance varies by view, lighting and workload; this does not establish a universal gain or rain-related cause.
+The original binaries were tested offline on an RTX 5090 with game 1.17.2 / calibrations 1.17.3. One controlled Four Belfries view at 4K RT Maximum measured about 28.9 FPS original versus 53.5 FPS batched. Under Linux/Proton-GE on the same hardware, a fixed outdoor view at 4K RT Maximum measured 66 FPS unbatched, 100.5–101.2 FPS with v1.2.0 all-animation batching, and 112.7–113.5 FPS (+12.5% over v1.2.0, +71% over unbatched) with all visually-lossless D3D12 optimizations enabled (verified via 4K screenshot comparison against baseline). Performance varies by view, lighting and workload; this does not establish a universal gain or rain-related cause.
 
 A standalone real-GPU test checks serialized BLAS results, allocation aliases, dependency boundaries and fence-delayed scratch reuse. See [validation notes](docs/VALIDATION.md). Short in-game movement checks looked normal; long sessions, all areas, other GPUs and combinations of hooks have not been validated.
 

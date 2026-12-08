@@ -61,12 +61,18 @@ Installation does not move, rename or delete any existing save files.
 
 CONFIGURATION
 
-Batching and full-rate updates are enabled by default. To change these
-settings, close the game and edit RTVegetation.ini before launching:
+Batching, full-rate updates, and D3D12 pipeline optimizations are enabled by
+default. To change these settings, close the game and edit RTVegetation.ini
+before launching:
   [Settings]
   UpdateInterval=1
   BatchMode=2
   BatchAllAnimation=1
+  BarrierOpt=2
+  CoalesceSubmits=2
+  AnimOverlap=2
+  CompactStaticBLAS=1
+  AsyncBLAS=1
 UpdateInterval=1 preserves every-frame updates. Optional UpdateInterval=2
 reduces vegetation refits to a two-frame schedule, which can make moving
 vegetation's RT representation lag by one frame. BatchMode=2 enables batching;
@@ -74,6 +80,19 @@ vegetation's RT representation lag by one frame. BatchMode=2 enables batching;
 BatchAllAnimation=1 also batches refits after other animated meshes, such as
 characters; 0 limits batching to recognized vegetation as in 1.0.x. The
 two-frame schedule always applies to vegetation only.
+BarrierOpt=2 elides zero-work redundant resource transitions (including unused
+render-target/depth bookends around compute and ray-tracing passes) and merges
+adjacent barrier calls (1 limits elision to immediate pairs; 0 disables).
+CoalesceSubmits=2 skips completely empty command lists and coalesces adjacent
+ExecuteCommandLists submissions (1 skips empty lists only; 0 disables).
+AnimOverlap=2 overlaps consecutive animation compute dispatches in a batched
+run using D3D12 Enhanced Barriers (SyncBefore=NONE) and holds post-animation
+transitions until flush (0 disables).
+CompactStaticBLAS=1 compacts static PREFER_FAST_TRACE BLASes in-place to reduce
+BVH memory and L2 cache footprint without changing geometry or TLAS builds.
+AsyncBLAS=1 offloads deferred animation BLAS refits into a single mega-batch on
+a dedicated async compute queue, overlapping refits with shadow and G-buffer
+rendering before TLAS build (0 runs batched refits on the direct queue).
 
 OPTIONAL RESHADE EFFECTS
 

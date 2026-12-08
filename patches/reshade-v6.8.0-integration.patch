@@ -1,5 +1,5 @@
 diff --git a/ReShade.vcxproj b/ReShade.vcxproj
-index 1948e3e..0659267 100644
+index 1948e3e8..0659267e 100644
 --- a/ReShade.vcxproj
 +++ b/ReShade.vcxproj
 @@ -1,4 +1,4 @@
@@ -31,7 +31,7 @@ index 1948e3e..0659267 100644
      <ClCompile Include="source\d3d12\d3d12_command_queue_downlevel.cpp" />
      <ClCompile Include="source\d3d12\d3d12_descriptor_heap.cpp" />
 diff --git a/source/addon_manager.cpp b/source/addon_manager.cpp
-index 55c1957..accf3e1 100644
+index 55c19574..accf3e1c 100644
 --- a/source/addon_manager.cpp
 +++ b/source/addon_manager.cpp
 @@ -16,6 +16,8 @@ extern void register_addon_depth();
@@ -87,7 +87,7 @@ index 55c1957..accf3e1 100644
  
  	// Remove all unloaded add-ons
 diff --git a/source/d3d12/d3d12_command_list.cpp b/source/d3d12/d3d12_command_list.cpp
-index 44f3d73..4f8759e 100644
+index 44f3d734..a84e37d7 100644
 --- a/source/d3d12/d3d12_command_list.cpp
 +++ b/source/d3d12/d3d12_command_list.cpp
 @@ -17,6 +17,7 @@ D3D12GraphicsCommandList::D3D12GraphicsCommandList(D3D12Device *device, ID3D12Gr
@@ -155,7 +155,7 @@ index 44f3d73..4f8759e 100644
  }
  void STDMETHODCALLTYPE D3D12GraphicsCommandList::CopyBufferRegion(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 NumBytes)
  {
-+	_er_batch.flush("CopyBufferRegion");
++	_er_batch.flush_copy_buffer(pDstBuffer, pSrcBuffer);
  #if RESHADE_ADDON >= 2
  	assert(pDstBuffer != nullptr && pSrcBuffer != nullptr);
  
@@ -163,7 +163,7 @@ index 44f3d73..4f8759e 100644
  }
  void STDMETHODCALLTYPE D3D12GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc, const D3D12_BOX *pSrcBox)
  {
-+	_er_batch.flush("CopyTextureRegion");
++	_er_batch.flush_copy_texture(pDst ? pDst->pResource : nullptr, pSrc ? pSrc->pResource : nullptr);
  #if RESHADE_ADDON >= 2
  	assert(pDst != nullptr && pSrc != nullptr && pDst->pResource != nullptr && pSrc->pResource != nullptr);
  
@@ -188,14 +188,16 @@ index 44f3d73..4f8759e 100644
  #if RESHADE_ADDON >= 2
  	assert(pDstResource != nullptr && pSrcResource != nullptr);
  
-@@ -450,6 +463,7 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::SetPipelineState(ID3D12Pipeline
+@@ -450,7 +463,8 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::SetPipelineState(ID3D12Pipeline
  }
  void STDMETHODCALLTYPE D3D12GraphicsCommandList::ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers)
  {
-+	_er_batch.barrier(NumBarriers, pBarriers);
- 	_orig->ResourceBarrier(NumBarriers, pBarriers);
+-	_orig->ResourceBarrier(NumBarriers, pBarriers);
++	if (!_er_batch.barrier(NumBarriers, pBarriers))
++		_orig->ResourceBarrier(NumBarriers, pBarriers);
  
  #if RESHADE_ADDON >= 2
+ 	if (!reshade::has_addon_event<reshade::addon_event::barrier>())
 @@ -485,6 +499,7 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::ResourceBarrier(UINT NumBarrier
  }
  void STDMETHODCALLTYPE D3D12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsCommandList *pCommandList)
@@ -343,7 +345,40 @@ index 44f3d73..4f8759e 100644
  	assert(_interface_version >= 4);
  
  	static_cast<ID3D12GraphicsCommandList4 *>(_orig)->ExecuteMetaCommand(pMetaCommand, pExecutionParametersData, ExecutionParametersDataSizeInBytes);
-@@ -1082,10 +1115,12 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::BuildRaytracingAccelerationStru
+@@ -1055,24 +1088,25 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::BuildRaytracingAccelerationStru
+ 
+ 	if (reshade::has_addon_event<reshade::addon_event::build_acceleration_structure>())
+ 	{
+-		std::vector<reshade::api::acceleration_structure_build_input> build_inputs;
+-		if (pDesc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL)
++		const bool is_tlas = (pDesc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL);
++		const uint32_t num_inputs = is_tlas ? 1u : pDesc->Inputs.NumDescs;
++		temp_mem<reshade::api::acceleration_structure_build_input, 4> build_inputs(num_inputs);
++		if (is_tlas)
+ 		{
+-			build_inputs.push_back({ reshade::api::resource {}, pDesc->Inputs.InstanceDescs, pDesc->Inputs.NumDescs, pDesc->Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS });
++			build_inputs[0] = { reshade::api::resource {}, pDesc->Inputs.InstanceDescs, pDesc->Inputs.NumDescs, pDesc->Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS };
+ 		}
+ 		else
+ 		{
+-			build_inputs.reserve(pDesc->Inputs.NumDescs);
+ 			for (UINT k = 0; k < pDesc->Inputs.NumDescs; ++k)
+-				build_inputs.push_back(reshade::d3d12::convert_acceleration_structure_build_input(pDesc->Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS ? *pDesc->Inputs.ppGeometryDescs[k] : pDesc->Inputs.pGeometryDescs[k]));
++				build_inputs[k] = reshade::d3d12::convert_acceleration_structure_build_input(pDesc->Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS ? *pDesc->Inputs.ppGeometryDescs[k] : pDesc->Inputs.pGeometryDescs[k]);
+ 		}
+ 
+ 		if (reshade::invoke_addon_event<reshade::addon_event::build_acceleration_structure>(
+ 				this,
+ 				reshade::d3d12::convert_acceleration_structure_type(pDesc->Inputs.Type),
+ 				reshade::d3d12::convert_acceleration_structure_build_flags(pDesc->Inputs.Flags),
+-				static_cast<uint32_t>(build_inputs.size()),
+-				build_inputs.data(),
++				num_inputs,
++				build_inputs.p,
+ 				reshade::api::resource {},
+ 				pDesc->ScratchAccelerationStructureData,
+ 				reshade::api::resource_view { pDesc->SourceAccelerationStructureData },
+@@ -1082,10 +1116,12 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::BuildRaytracingAccelerationStru
  	}
  #endif
  
@@ -356,7 +391,7 @@ index 44f3d73..4f8759e 100644
  	assert(_interface_version >= 4);
  
  #if RESHADE_ADDON >= 2
-@@ -1114,6 +1149,7 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::EmitRaytracingAccelerationStruc
+@@ -1114,6 +1150,7 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::EmitRaytracingAccelerationStruc
  }
  void STDMETHODCALLTYPE D3D12GraphicsCommandList::CopyRaytracingAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS DestAccelerationStructureData, D3D12_GPU_VIRTUAL_ADDRESS SourceAccelerationStructureData, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode)
  {
@@ -364,15 +399,15 @@ index 44f3d73..4f8759e 100644
  	assert(_interface_version >= 4);
  #if RESHADE_ADDON >= 2
  	if (reshade::invoke_addon_event<reshade::addon_event::copy_acceleration_structure>(
-@@ -1139,6 +1175,7 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::SetPipelineState1(ID3D12StateOb
+@@ -1139,6 +1176,7 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::SetPipelineState1(ID3D12StateOb
  }
  void STDMETHODCALLTYPE D3D12GraphicsCommandList::DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc)
  {
-+	_er_batch.flush("DispatchRays");
++	_er_batch.on_dispatch_rays();
  	assert(_interface_version >= 4);
  
  #if RESHADE_ADDON
-@@ -1183,6 +1220,7 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::RSSetShadingRateImage(ID3D12Res
+@@ -1183,6 +1221,7 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::RSSetShadingRateImage(ID3D12Res
  
  void STDMETHODCALLTYPE D3D12GraphicsCommandList::DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ)
  {
@@ -380,7 +415,7 @@ index 44f3d73..4f8759e 100644
  	assert(_interface_version >= 6);
  
  #if RESHADE_ADDON
-@@ -1195,6 +1233,7 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::DispatchMesh(UINT ThreadGroupCo
+@@ -1195,6 +1234,7 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::DispatchMesh(UINT ThreadGroupCo
  
  void STDMETHODCALLTYPE D3D12GraphicsCommandList::Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups)
  {
@@ -388,7 +423,7 @@ index 44f3d73..4f8759e 100644
  	assert(_interface_version >= 7);
  
  	static_cast<ID3D12GraphicsCommandList7 *>(_orig)->Barrier(NumBarrierGroups, pBarrierGroups);
-@@ -1284,6 +1323,7 @@ void   STDMETHODCALLTYPE D3D12GraphicsCommandList::SetProgram(const D3D12_SET_PR
+@@ -1284,6 +1324,7 @@ void   STDMETHODCALLTYPE D3D12GraphicsCommandList::SetProgram(const D3D12_SET_PR
  }
  void   STDMETHODCALLTYPE D3D12GraphicsCommandList::DispatchGraph(const D3D12_DISPATCH_GRAPH_DESC *pDesc)
  {
@@ -397,7 +432,7 @@ index 44f3d73..4f8759e 100644
  
  	static_cast<ID3D12GraphicsCommandList10 *>(_orig)->DispatchGraph(pDesc);
 diff --git a/source/d3d12/d3d12_command_list.hpp b/source/d3d12/d3d12_command_list.hpp
-index e09f3de..11253f9 100644
+index e09f3dea..11253f96 100644
 --- a/source/d3d12/d3d12_command_list.hpp
 +++ b/source/d3d12/d3d12_command_list.hpp
 @@ -6,12 +6,14 @@
@@ -416,35 +451,71 @@ index e09f3de..11253f9 100644
  	~D3D12GraphicsCommandList();
  
 diff --git a/source/d3d12/d3d12_command_queue.cpp b/source/d3d12/d3d12_command_queue.cpp
-index 2b5073e..31e83a5 100644
+index 2b5073e9..d2e08752 100644
 --- a/source/d3d12/d3d12_command_queue.cpp
 +++ b/source/d3d12/d3d12_command_queue.cpp
-@@ -180,6 +180,7 @@ void    STDMETHODCALLTYPE D3D12CommandQueue::ExecuteCommandLists(UINT NumCommand
+@@ -169,10 +169,12 @@ HRESULT STDMETHODCALLTYPE D3D12CommandQueue::GetDevice(REFIID riid, void **ppvDe
+ 
+ void    STDMETHODCALLTYPE D3D12CommandQueue::UpdateTileMappings(ID3D12Resource *pResource, UINT NumResourceRegions, const D3D12_TILED_RESOURCE_COORDINATE *pResourceRegionStartCoordinates, const D3D12_TILE_REGION_SIZE *pResourceRegionSizes, ID3D12Heap *pHeap, UINT NumRanges, const D3D12_TILE_RANGE_FLAGS *pRangeFlags, const UINT *pHeapRangeStartOffsets, const UINT *pRangeTileCounts, D3D12_TILE_MAPPING_FLAGS Flags)
+ {
++	er_batch::flush_queue(_orig);
+ 	_orig->UpdateTileMappings(pResource, NumResourceRegions, pResourceRegionStartCoordinates, pResourceRegionSizes, pHeap, NumRanges, pRangeFlags, pHeapRangeStartOffsets, pRangeTileCounts, Flags);
+ }
+ void    STDMETHODCALLTYPE D3D12CommandQueue::CopyTileMappings(ID3D12Resource *pDstResource, const D3D12_TILED_RESOURCE_COORDINATE *pDstRegionStartCoordinate, ID3D12Resource *pSrcResource, const D3D12_TILED_RESOURCE_COORDINATE *pSrcRegionStartCoordinate, const D3D12_TILE_REGION_SIZE *pRegionSize, D3D12_TILE_MAPPING_FLAGS Flags)
+ {
++	er_batch::flush_queue(_orig);
+ 	_orig->CopyTileMappings(pDstResource, pDstRegionStartCoordinate, pSrcResource, pSrcRegionStartCoordinate, pRegionSize, Flags);
+ }
+ void    STDMETHODCALLTYPE D3D12CommandQueue::ExecuteCommandLists(UINT NumCommandLists, ID3D12CommandList *const *ppCommandLists)
+@@ -180,7 +182,9 @@ void    STDMETHODCALLTYPE D3D12CommandQueue::ExecuteCommandLists(UINT NumCommand
  	// Synchronize access to this command queue while events are invoked and the immediate command list may be accessed
  	std::unique_lock<std::recursive_mutex> lock(_mutex);
  
 +	std::vector<std::shared_ptr<er_batch::arena>> batch_arenas;
  	temp_mem<ID3D12CommandList *> command_lists(NumCommandLists);
++	temp_mem<er_batch::state *> batch_states(NumCommandLists);
  	for (UINT i = 0; i < NumCommandLists; ++i)
  	{
-@@ -194,6 +195,7 @@ void    STDMETHODCALLTYPE D3D12CommandQueue::ExecuteCommandLists(UINT NumCommand
+ 		assert(ppCommandLists[i] != nullptr);
+@@ -194,11 +198,14 @@ void    STDMETHODCALLTYPE D3D12CommandQueue::ExecuteCommandLists(UINT NumCommand
  
  			// Get original command list pointer from proxy object
  			command_lists[i] = command_list_proxy->_orig;
++			batch_states[i] = &command_list_proxy->_er_batch;
 +			for (auto &arena : command_list_proxy->_er_batch.scratch()) batch_arenas.push_back(std::move(arena));
  		}
  		else
  		{
-@@ -207,6 +209,7 @@ void    STDMETHODCALLTYPE D3D12CommandQueue::ExecuteCommandLists(UINT NumCommand
+ 			// This can be a compute command list too, which have no proxy object
+ 			command_lists[i] = ppCommandLists[i];
++			batch_states[i] = nullptr;
+ 		}
+ 	}
+ 
+@@ -206,7 +213,7 @@ void    STDMETHODCALLTYPE D3D12CommandQueue::ExecuteCommandLists(UINT NumCommand
+ 
  	lock.unlock();
  
- 	_orig->ExecuteCommandLists(NumCommandLists, command_lists.p);
-+	er_batch::submitted(_orig, batch_arenas);
+-	_orig->ExecuteCommandLists(NumCommandLists, command_lists.p);
++	er_batch::execute_lists(_orig, NumCommandLists, command_lists.p, batch_states.p, batch_arenas);
  }
  void    STDMETHODCALLTYPE D3D12CommandQueue::SetMarker(UINT Metadata, const void *pData, UINT Size)
  {
+@@ -222,10 +229,12 @@ void    STDMETHODCALLTYPE D3D12CommandQueue::EndEvent()
+ }
+ HRESULT STDMETHODCALLTYPE D3D12CommandQueue::Signal(ID3D12Fence *pFence, UINT64 Value)
+ {
++	er_batch::flush_queue(_orig);
+ 	return _orig->Signal(pFence, Value);
+ }
+ HRESULT STDMETHODCALLTYPE D3D12CommandQueue::Wait(ID3D12Fence *pFence, UINT64 Value)
+ {
++	er_batch::flush_queue(_orig);
+ 	return _orig->Wait(pFence, Value);
+ }
+ HRESULT STDMETHODCALLTYPE D3D12CommandQueue::GetTimestampFrequency(UINT64 *pFrequency)
 diff --git a/source/d3d12/d3d12_device.cpp b/source/d3d12/d3d12_device.cpp
-index fab80ad..acbab35 100644
+index fab80ad3..7b95bfb1 100644
 --- a/source/d3d12/d3d12_device.cpp
 +++ b/source/d3d12/d3d12_device.cpp
 @@ -1,3 +1,4 @@
@@ -476,7 +547,22 @@ index fab80ad..acbab35 100644
  
  			reshade::hooks::install("ID3D12Resource::GetDevice", reshade::hooks::vtable_from_instance(resource), 7, &ID3D12Resource_GetDevice);
  
-@@ -1560,6 +1564,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateCommittedResource2(const D3D12_HEAP
+@@ -1471,7 +1475,13 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateStateObject(const D3D12_STATE_OBJEC
+ void    STDMETHODCALLTYPE D3D12Device::GetRaytracingAccelerationStructurePrebuildInfo(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *pDesc, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *pInfo)
+ {
+ 	// assert(_interface_version >= 5); // Cyberpunk 2077 incorrectly calls this on a 'ID3D12Device3' object
+-
++	if (pDesc != nullptr)
++	{
++		D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS modified = *pDesc;
++		er_batch::adjust_prebuild_info(modified);
++		static_cast<ID3D12Device5 *>(_orig)->GetRaytracingAccelerationStructurePrebuildInfo(&modified, pInfo);
++		return;
++	}
+ 	static_cast<ID3D12Device5 *>(_orig)->GetRaytracingAccelerationStructurePrebuildInfo(pDesc, pInfo);
+ }
+ D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE D3D12Device::CheckDriverMatchingIdentifier(D3D12_SERIALIZED_DATA_TYPE SerializedDataType, const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER *pIdentifierToCheck)
+@@ -1560,6 +1570,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateCommittedResource2(const D3D12_HEAP
  			riid == __uuidof(ID3D12Resource2))
  		{
  			const auto resource = static_cast<ID3D12Resource *>(*ppvResource);
@@ -484,7 +570,7 @@ index fab80ad..acbab35 100644
  
  			reshade::hooks::install("ID3D12Resource::GetDevice", reshade::hooks::vtable_from_instance(resource), 7, &ID3D12Resource_GetDevice);
  
-@@ -1616,6 +1621,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreatePlacedResource1(ID3D12Heap *pHeap,
+@@ -1616,6 +1627,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreatePlacedResource1(ID3D12Heap *pHeap,
  			riid == __uuidof(ID3D12Resource2))
  		{
  			const auto resource = static_cast<ID3D12Resource *>(*ppvResource);
@@ -492,7 +578,7 @@ index fab80ad..acbab35 100644
  
  			reshade::hooks::install("ID3D12Resource::GetDevice", reshade::hooks::vtable_from_instance(resource), 7, &ID3D12Resource_GetDevice);
  
-@@ -1757,6 +1763,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateCommittedResource3(const D3D12_HEAP
+@@ -1757,6 +1769,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateCommittedResource3(const D3D12_HEAP
  			riid == __uuidof(ID3D12Resource2))
  		{
  			const auto resource = static_cast<ID3D12Resource *>(*ppvResource);
@@ -500,7 +586,7 @@ index fab80ad..acbab35 100644
  
  			reshade::hooks::install("ID3D12Resource::GetDevice", reshade::hooks::vtable_from_instance(resource), 7, &ID3D12Resource_GetDevice);
  
-@@ -1814,6 +1821,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreatePlacedResource2(ID3D12Heap *pHeap,
+@@ -1814,6 +1827,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreatePlacedResource2(ID3D12Heap *pHeap,
  			riid == __uuidof(ID3D12Resource2))
  		{
  			const auto resource = static_cast<ID3D12Resource *>(*ppvResource);
@@ -508,7 +594,7 @@ index fab80ad..acbab35 100644
  
  			reshade::hooks::install("ID3D12Resource::GetDevice", reshade::hooks::vtable_from_instance(resource), 7, &ID3D12Resource_GetDevice);
  
-@@ -2315,6 +2323,7 @@ void D3D12Device::invoke_init_resource_event(const reshade::api::resource_desc &
+@@ -2315,6 +2329,7 @@ void D3D12Device::invoke_init_resource_event(const reshade::api::resource_desc &
  
  	register_destruction_callback_d3dx(resource, [this, resource]() {
  		reshade::invoke_addon_event<reshade::addon_event::destroy_resource>(this, to_handle(resource));
@@ -517,7 +603,7 @@ index fab80ad..acbab35 100644
  	});
  
 diff --git a/source/dll_main.cpp b/source/dll_main.cpp
-index f1652b4..47240f1 100644
+index f1652b49..47240f11 100644
 --- a/source/dll_main.cpp
 +++ b/source/dll_main.cpp
 @@ -118,9 +118,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
@@ -533,3 +619,23 @@ index f1652b4..47240f1 100644
  
  			g_reshade_base_path = get_base_path(default_base_to_target_executable_path);
  
+diff --git a/source/dxgi/dxgi_swapchain.cpp b/source/dxgi/dxgi_swapchain.cpp
+index ce7d6acb..5a2cf1b1 100644
+--- a/source/dxgi/dxgi_swapchain.cpp
++++ b/source/dxgi/dxgi_swapchain.cpp
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "dxgi_swapchain.hpp"
++#include "d3d12/er_batch.hpp"
+ #include "d3d10/d3d10_device.hpp"
+ #include "d3d10/d3d10_impl_swapchain.hpp"
+ #include "d3d11/d3d11_device.hpp"
+@@ -257,6 +258,7 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::GetDevice(REFIID riid, void **ppDevice)
+ 
+ HRESULT STDMETHODCALLTYPE DXGISwapChain::Present(UINT SyncInterval, UINT Flags)
+ {
++	er_batch::flush_all_queues();
+ 	on_present(Flags);
+ 
+ 	assert(!g_in_dxgi_runtime);

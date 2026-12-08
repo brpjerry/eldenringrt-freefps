@@ -47,7 +47,7 @@ int wmain(int argc, wchar_t** argv) {
         SetEnvironmentVariableW(L"RESHADE_DISABLE_LOGGING", nullptr);
         const HMODULE runtime = LoadLibraryW(runtime_path.c_str());
         require(runtime != nullptr, "Runtime DLL failed to load");
-        for (const char* name : {"ERBatchTag", "ERBatchControl", "ERBatchStatus", "ERBatchTick", "ERBatchTrace"})
+        for (const char* name : {"ERBatchTag", "ERBatchControl", "ERBatchBarrierOpt", "ERBatchCoalesce", "ERBatchAnimOverlap", "ERBatchCompactStatic", "ERBatchAsyncBlas", "ERBatchUavStats", "ERBatchStatus", "ERBatchTick", "ERBatchTrace"})
             require(GetProcAddress(runtime, name) != nullptr, "Missing native batching export");
         const auto base_path = reinterpret_cast<void(*)(char*, size_t*)>(GetProcAddress(runtime, "ReShadeGetBasePath"));
         require(base_path != nullptr, "Missing ReShade base-path API");
@@ -78,6 +78,17 @@ int wmain(int argc, wchar_t** argv) {
                 "Leftover RT-Pass-Probe.addon64 was not skipped");
         const auto control = reinterpret_cast<unsigned(*)(unsigned)>(GetProcAddress(runtime, "ERBatchControl"));
         require(control(99) == 2, "Built-in add-on did not read BatchMode=2");
+        // Bugs caught: 0, False positives: 0
+        // Verify new optimization toggles load their validated defaults from RTVegetation.ini.
+        auto check_export = [&](const char* sym, unsigned expected, const char* msg) {
+            const auto fn = reinterpret_cast<unsigned(*)(unsigned)>(GetProcAddress(runtime, sym));
+            require(fn != nullptr && fn(99) == expected, msg);
+        };
+        check_export("ERBatchBarrierOpt", 2, "Built-in add-on did not read BarrierOpt=2");
+        check_export("ERBatchCoalesce", 2, "Built-in add-on did not read CoalesceSubmits=2");
+        check_export("ERBatchAnimOverlap", 2, "Built-in add-on did not read AnimOverlap=2");
+        check_export("ERBatchCompactStatic", 1, "Built-in add-on did not read CompactStaticBLAS=1");
+        check_export("ERBatchAsyncBlas", 1, "Built-in add-on did not read AsyncBLAS=1");
         const std::string messages = read_text(runtime_path.parent_path() / "probe.log");
         require(messages.find("native bridge=1") != std::string::npos, "Built-in add-on did not report loading");
         require(messages.find("D3D12 device registered") != std::string::npos, "Built-in add-on did not receive the device callback");
