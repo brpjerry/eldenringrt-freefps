@@ -45,7 +45,6 @@ std::atomic<uint32_t> interval{1};
 // Also batch refits after other pre-RayQuery animation compute (skinned
 // characters and other animated meshes), not only recognized vegetation.
 std::atomic<bool> all_animation{false};
-bool compact_enabled_at_startup=false;
 struct PipelineMeta {
     std::string name;
     bool is_legacy=false;
@@ -316,7 +315,7 @@ void Present(command_queue* queue,swapchain*,const rect*,const rect*,uint32_t,co
         else {ERBatchAnimOverlap(value);reply="AnimOverlap="+std::to_string(value);}
     } else if(verb=="compact") {
         unsigned value=99;input>>value;
-        if(value>1 || profiler.armed() || (value==1 && !compact_enabled_at_startup))reply="Compact rejected";
+        if(value>1 || profiler.armed() || (value==1 && ERBatchCompactStatic(99)==0))reply="Compact rejected";
         else {ERBatchCompactStatic(value);reply="CompactStatic="+std::to_string(value);}
     } else if(verb=="asyncblas") {
         unsigned value=99;input>>value;
@@ -364,7 +363,6 @@ void register_addon_rt_pass_probe() {
     const auto coal = ERBatchCoalesce(GetPrivateProfileIntW(L"Settings",L"CoalesceSubmits",1,settings.c_str()));
     const auto aov = ERBatchAnimOverlap(GetPrivateProfileIntW(L"Settings",L"AnimOverlap",2,settings.c_str()));
     const auto comp = ERBatchCompactStatic(GetPrivateProfileIntW(L"Settings",L"CompactStaticBLAS",1,settings.c_str()));
-    compact_enabled_at_startup = (comp != 0);
     const auto ablas = ERBatchAsyncBlas(GetPrivateProfileIntW(L"Settings",L"AsyncBLAS",1,settings.c_str()));
     const auto configured=GetPrivateProfileIntW(L"Settings",L"UpdateInterval",1,settings.c_str());
     interval=configured>=1 && configured<=4?configured:1;

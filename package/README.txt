@@ -85,13 +85,14 @@ barrier calls and defers unused render-target/depth-write entries across
 compute, RT, copy, and unrelated UAV barriers, merging adjacent barrier calls
 (1 keeps deferred cancellation until the next work command without keeping
 RT/DSV transitions across compute/RT/copy; 0 disables).
-CoalesceSubmits=1 skips completely empty command lists while preserving all
-ExecuteCommandLists boundaries (2 also coalesces consecutive submissions,
-opt-in; 0 disables).
+CoalesceSubmits=1 skips completely empty command lists without merging separate
+ExecuteCommandLists calls (2 also coalesces consecutive submissions, opt-in;
+0 disables).
 AnimOverlap=2 overlaps consecutive animation compute dispatches in a batched
 run using D3D12 Enhanced Barriers (SyncBefore=NONE, falling back to normal
 barriers if unsupported) and holds post-animation transitions until flush
-(1 elides pre-animation transitions without Enhanced Barriers; 0 disables).
+(1 holds post-animation transitions and elides deferred-BLAS UAV barriers while
+keeping legacy pre-animation barriers; 0 disables).
 CompactStaticBLAS=1 compacts static PREFER_FAST_TRACE BLASes in-place to reduce
 BVH memory and L2 cache footprint without changing geometry or TLAS builds.
 AsyncBLAS=1 offloads deferred animation BLAS refits into a single mega-batch on
