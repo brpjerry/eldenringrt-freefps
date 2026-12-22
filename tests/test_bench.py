@@ -249,11 +249,23 @@ class DryRunTests(TempFolder):
         self.assertIn("AsyncBLAS=1", self.ini.read_text().splitlines())
 
     # Bugs caught: 0, False positives: 0
-    def test_ab_refuses_the_setting_that_segments_override(self):
-        result = self.run_script("er-bench-ab", "tag", "BatchMode", "2", "0")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("--segments", result.stderr)
-        self.assertEqual(self.calls.read_text(), "")
+    def test_ab_refuses_what_a_segment_would_override(self):
+        for args in (("BatchMode", "2", "0"), ("batchmode", "2", "0"), ("AnimOverlap", "2", "0", "2", "2:animoverlap=1")):
+            with self.subTest(args):
+                result = self.run_script("er-bench-ab", "tag", *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("er-bench-run", result.stderr)
+                self.assertEqual(self.calls.read_text(), "")
+
+    # Bugs caught: 0, False positives: 0
+    def test_ab_changes_the_entry_that_the_game_reads(self):
+        # Windows ignores case and spaces around "=" and uses the first match, so a second entry has no effect.
+        self.stub_session()
+        self.ini.write_text("[Settings]\nAnimOverlap = 2\nAsyncBLAS=1\n")
+        result = self.run_script("er-bench-ab", "tag", "animoverlap", "2", "0", "1", KEY="animoverlap")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(re.findall(r"animoverlap=\d$", self.calls.read_text(), re.MULTILINE), ["animoverlap=2", "animoverlap=0"])
+        self.assertEqual(self.ini.read_text(), "[Settings]\nanimoverlap=2\nAsyncBLAS=1\n")
 
     # Bugs caught: 0, False positives: 0
     def test_session_restores_the_desktop_when_it_cannot_measure(self):

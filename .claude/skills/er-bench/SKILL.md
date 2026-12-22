@@ -82,8 +82,9 @@ tools/bench/er-bench-ab overlap AnimOverlap 2 0        # <tag> <Key> <A> <B> [ro
 ```
 
 It stops at the first failure. Afterwards the setting is back at the first value, whatever it was before.
-Tags may contain letters, digits, `-` and `_`, and must not start with `-`. Keep them short: capture
-labels, made from the tag and the segment, may have at most 63 characters.
+Segments may only be batch modes here; put other settings into `RTVegetation.ini`. Tags may contain
+letters, digits, `-` and `_`, and must not start with `-`. Keep them short: capture labels, made from the
+tag and the segment, may have at most 63 characters.
 
 Compare something that can change while the game runs in one launch, which avoids launch noise. A
 segment is a batch mode, optionally with add-on commands (`animation`, `barrieropt`, `coalesce`,
