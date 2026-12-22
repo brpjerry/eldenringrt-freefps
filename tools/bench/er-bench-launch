@@ -1,0 +1,49 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Restore the baseline save, then launch ELDEN RING through me3 with MangoHud
+# frame-time logging (HUD hidden). The game window is moved to workspace
+# ER_WORKSPACE as soon as it appears, so the current workspace stays put.
+# Blocks until the game exits.
+# usage: er-bench-launch <tag> [mangohud-log-options=autostart_log=1]
+set -eu
+tag=${1:?usage: er-bench-launch <tag> [mangohud-log-options]}
+log_options=${2:-autostart_log=1}
+bin=$(cd "$(dirname "$0")" && pwd)
+settings=$(python3 -I "$bin/bench_common.py" env ER_SAVE_DIR ER_WORKSPACE)
+eval "$settings"
+save=$(python3 -I "$bin/bench_common.py" save-name "$ER_PROFILE")
+baseline="$ER_BENCH_ROOT/save-baseline/$save"
+[ -f "$baseline" ] || { echo "baseline save not found: $baseline" >&2; exit 1; }
+[ -d "$ER_SAVE_DIR" ] || { echo "ER_SAVE_DIR is not a folder: $ER_SAVE_DIR" >&2; exit 1; }
+if pgrep -x eldenring.exe >/dev/null; then echo "game already running" >&2; exit 1; fi
+HYPRLAND_INSTANCE_SIGNATURE=$(python3 -I "$bin/bench_common.py" hypr-signature); export HYPRLAND_INSTANCE_SIGNATURE
+cp -p "$baseline" "$ER_SAVE_DIR/"
+if [ -f "$baseline.bak" ]; then cp -p "$baseline.bak" "$ER_SAVE_DIR/"; fi
+logs="$ER_BENCH_ROOT/logs/$tag"; mkdir -p "$logs"
+echo "$(date +%s.%N) launch $tag" >> "$logs/events.txt"
+
+(   # Move the game window off the current workspace once it exists.
+    i=0
+    while [ $i -lt 600 ]; do
+        if hyprctl clients | grep -q 'class: steam_app_1245620'; then
+            hyprctl dispatch "hl.dsp.window.move({ window = \"class:steam_app_1245620\", workspace = $ER_WORKSPACE, follow = false })" >> "$logs/events.txt" 2>&1
+            echo "$(date +%s.%N) moved window to workspace $ER_WORKSPACE" >> "$logs/events.txt"
+            exit 0
+        fi
+        i=$((i + 1)); sleep 0.2
+    done
+) &
+
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+export DISPLAY="${DISPLAY:-:0}"
+export PROTON_ENABLE_WAYLAND="${PROTON_ENABLE_WAYLAND:-1}"
+export MANGOHUD=1
+export MANGOHUD_CONFIG="no_display,output_folder=$logs,$log_options,log_interval=0"
+# The numbers in docs/VALIDATION.md were measured with this vkd3d-proton option.
+export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}no_descriptor_heap"
+if [ -n "${ER_LAUNCH_ENV:-}" ]; then
+    # shellcheck source=/dev/null
+    . "$ER_LAUNCH_ENV"
+fi
+"$ER_ME3" launch -g eldenring -p "$ER_PROFILE" > "$logs/me3-launch.log" 2>&1
+echo "$(date +%s.%N) exited" >> "$logs/events.txt"

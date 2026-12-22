@@ -1,0 +1,24 @@
+# ME3 profile for benchmarks. Copy it to <ER_BENCH_ROOT>/me3/er-bench.me3.
+# Paths are relative to the profile. Keep the mods the same in every run you compare.
+profileVersion = "v1"
+# Every benchmark launch overwrites this save with the baseline. Use a name that no
+# other profile uses, never the save you play on.
+savefile = "er-bench.sl2"
+start_online = false
+disable_arxan = true
+mem_patch = false
+
+[[supports]]
+game = "elden-ring"
+
+# The game caps itself at 60 FPS, so a benchmark needs an FPS unlocker (not included):
+# [[natives]]
+# path = "path/to/your/fps-unlocker.dll"
+# load_early = true
+
+# The build under test. For er-bench-nort.me3 (stock game), copy this file and delete
+# everything from here to the end.
+[[natives]]
+path = "RT-Batching-dev/EldenRingRT.dll"
+load_early = true
+config = ["RTVegetation.ini", "ReShade.ini"]

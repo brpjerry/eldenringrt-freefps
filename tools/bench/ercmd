@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Send one command to the RT Pass Probe add-on and print its reply.
+
+The add-on polls <ER_MOD_DIR>/command.txt every 200 ms from Present and writes
+the reply to <ER_MOD_DIR>/command.done. Exits 2 if no reply arrives within the
+timeout (game not running, paused on a loading screen, or add-on not loaded).
+
+usage: ercmd <command words...> [--timeout S]
+"""
+import os
+import sys
+import time
+
+from bench_common import settings
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: ercmd <command words...> [--timeout S]", file=sys.stderr)
+        return 64
+    args = sys.argv[1:]
+    timeout = 10.0
+    if "--timeout" in args:
+        i = args.index("--timeout")
+        timeout = float(args[i + 1])
+        del args[i:i + 2]
+    mod = settings()["ER_MOD_DIR"]
+    if not os.path.isdir(mod):
+        raise SystemExit(f"ER_MOD_DIR is not a folder: {mod}")
+    done = os.path.join(mod, "command.done")
+    before = os.stat(done).st_mtime_ns if os.path.exists(done) else 0
+    with open(os.path.join(mod, "command.txt"), "w") as f:
+        f.write(" ".join(args) + "\n")
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if os.path.exists(done) and os.stat(done).st_mtime_ns != before:
+            time.sleep(0.05)
+            print(f"{time.time():.3f} {open(done).read().strip()}")
+            return 0
+        time.sleep(0.05)
+    print(f"{time.time():.3f} TIMEOUT waiting for reply to: {' '.join(args)}", file=sys.stderr)
+    return 2
+
+if __name__ == "__main__":
+    sys.exit(main())

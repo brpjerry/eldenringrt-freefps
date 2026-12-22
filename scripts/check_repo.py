@@ -32,6 +32,7 @@ def main():
         text = data.decode("utf-8", errors="replace")
         patterns = (
             r"(?i)[a-z]:[\\/]+users[\\/]+",
+            r"/(?:home|Users)/[\w.-]+/",
             r"(?<!\d)7656\d{13}(?!\d)",
             r"gh[pousr]_[A-Za-z0-9]{30,}",
             r"-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----",

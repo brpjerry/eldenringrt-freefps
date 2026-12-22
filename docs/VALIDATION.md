@@ -35,7 +35,7 @@ Starting with 1.0.3, CI also executes `runtime_load_test.exe` against the built 
 
 ## Linux / Proton measurements (1.1.0 development)
 
-Platform: RTX 5090 (driver 620.73), Ryzen 7 9800X3D, Arch Linux, GE-Proton11-14 (vkd3d-proton cae8353e), `VKD3D_CONFIG=no_descriptor_heap`, 3840×2160, RT Maximum, offline ME3 session. Each launch restored the same save; the character stood still at a fixed outdoor view. FPS is the add-on's frame counter over 20-second segments. Settings that can change at runtime were alternated within one session; launch-time settings were alternated across launches (ABAB). Launch-to-launch noise was about ±1 FPS.
+Platform: RTX 5090 (driver 620.73), Ryzen 7 9800X3D, Arch Linux, GE-Proton11-14 (vkd3d-proton cae8353e), `VKD3D_CONFIG=no_descriptor_heap`, 3840×2160, RT Maximum, offline ME3 session. Each launch restored the same save; the character stood still at a fixed outdoor view. FPS is the add-on's frame counter over 20-second segments. Settings that can change at runtime were alternated within one session; launch-time settings were alternated across launches (ABAB). Launch-to-launch noise was about ±1 FPS. The scripts are in `tools/bench/`; the [er-bench skill](../.claude/skills/er-bench/SKILL.md) describes the procedure.
 
 | Configuration | FPS (segments) |
 | --- | --- |

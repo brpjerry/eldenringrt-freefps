@@ -46,8 +46,9 @@ This is an unofficial modified ReShade build. Use the offline profile with EAC d
 - `src/addon/`: animation recognition, cadence policy and optional development profiling.
 - `src/native/`: canonical native batching implementation.
 - `patches/`: integration changes applied to pinned ReShade.
-- `tests/`: standalone DirectX 12 correctness test.
+- `tests/`: standalone DirectX 12 correctness test, and checks of the scripts.
 - `scripts/`: dependency preparation, build, package and source checks.
+- `tools/bench/`: in-game A/B benchmarks on Linux, used for the results in the validation notes. The [er-bench skill](.claude/skills/er-bench/SKILL.md) explains how to run them.
 - `package/`: public profile, configuration and installation instructions.
 - `licenses/`: preserved upstream notices.
 
