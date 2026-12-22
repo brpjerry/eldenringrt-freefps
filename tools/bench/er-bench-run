@@ -28,3 +28,4 @@ until "$bin/ercmd" status --timeout 2 >/dev/null 2>&1; do
 done
 "$bin/er-bench-session" "$tag" "$@"
 wait "$launcher" || true
+trap - EXIT  # the session has cleaned up already

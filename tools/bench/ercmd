@@ -10,6 +10,7 @@ There is one mailbox, so send one command at a time.
 usage: ercmd <command words...> [--timeout S]
 """
 import os
+from pathlib import Path
 import sys
 import time
 
@@ -41,8 +42,7 @@ def main():
             print(f"{time.time():.3f} {open(done).read().strip()}")
             return 0
         time.sleep(0.05)
-    if os.path.exists(request):
-        os.remove(request)  # otherwise it would take effect later, even in the next launch
+    Path(request).unlink(missing_ok=True)  # otherwise it would take effect later, even in the next launch
     print(f"{time.time():.3f} TIMEOUT waiting for reply to: {' '.join(args)}", file=sys.stderr)
     return 2
 

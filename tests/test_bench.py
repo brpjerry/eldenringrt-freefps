@@ -181,7 +181,7 @@ class DryRunTests(TempFolder):
         self.environ = {
             "PATH": str(self.root / "path"), "HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root / "runtime"),
             "ER_BENCH_ROOT": str(self.root / "data"), "ER_SAVE_DIR": str(self.root / "saves"),
-            "ER_WORKSPACE": "8", "ER_HOME_WORKSPACE": "3", "ER_OUTPUT": "OUTPUT-1", "ER_NOTICE": "announce",
+            "FAIL_AT": "nothing", "ER_WORKSPACE": "8", "ER_HOME_WORKSPACE": "3", "ER_OUTPUT": "OUTPUT-1", "ER_NOTICE": "announce",
             "CALLS": str(self.calls), "GAME": str(self.root / "game-is-running"),
         }
 
@@ -193,7 +193,7 @@ class DryRunTests(TempFolder):
         """Replace the measuring part, which takes minutes, with one that records the setting under test."""
         (self.bin / "er-bench-session").write_text(
             '#!/bin/sh\necho "session $* $(grep "^$KEY=" "$ER_MOD_DIR/RTVegetation.ini")" >> "$CALLS"\n'
-            'rm "$GAME"\nexit "${SESSION_RESULT:-0}"\n')
+            '! grep -qx "$FAIL_AT" "$ER_MOD_DIR/RTVegetation.ini" || exit 1\nrm "$GAME"\n')
 
     # Bugs caught: 0, False positives: 0
     def test_launch_names_the_missing_setting_and_starts_nothing(self):
@@ -205,12 +205,14 @@ class DryRunTests(TempFolder):
     # Bugs caught: 0, False positives: 0
     def test_running_game_and_its_save_are_left_alone(self):
         self.write("game-is-running", "")
-        for script in ("er-bench-launch", "er-bench-run", "er-bench-nort.py"):
+        settings = self.ini.read_text()
+        for script, *args in (("er-bench-launch",), ("er-bench-run",), ("er-bench-nort.py",), ("er-bench-ab", "AnimOverlap", "1", "0")):
             with self.subTest(script=script):
-                result = self.run_script(script, "t")
+                result = self.run_script(script, "t", *args)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("already running", result.stderr)
                 self.assertEqual((self.calls.read_text(), self.save.read_text()), ("", "precious"))
+                self.assertEqual(self.ini.read_text(), settings)
 
     # Bugs caught: 0, False positives: 0
     def test_ab_alternates_values_from_the_same_save_and_restores_the_first(self):
@@ -242,9 +244,10 @@ class DryRunTests(TempFolder):
     # Bugs caught: 0, False positives: 0
     def test_ab_stops_and_restores_when_a_measurement_fails(self):
         self.stub_session()
-        result = self.run_script("er-bench-ab", "tag", "AsyncBLAS", "1", "0", KEY="AsyncBLAS", SESSION_RESULT="1")
+        result = self.run_script("er-bench-ab", "tag", "AsyncBLAS", "1", "0", KEY="AsyncBLAS", FAIL_AT="AsyncBLAS=0")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.calls.read_text().count("me3 launch"), 1)
+        self.assertEqual(self.calls.read_text().count("me3 launch"), 2)
+        self.assertIn("pkill -x eldenring.exe", self.calls.read_text())  # the failed session left the game running
         self.assertIn("workspace = 3", self.calls.read_text())
         self.assertIn("AsyncBLAS=1", self.ini.read_text().splitlines())
 
@@ -270,7 +273,7 @@ class DryRunTests(TempFolder):
     # Bugs caught: 0, False positives: 0
     def test_session_restores_the_desktop_when_it_cannot_measure(self):
         closed = io.StringIO()
-        closed.write = mock.Mock(side_effect=BrokenPipeError)  # Ctrl+C stops the grep in er-bench-ab first
+        closed.write = mock.Mock(side_effect=BrokenPipeError)  # Ctrl+C also stops a program that reads the output
         for name, output in (("world never loads", io.StringIO()), ("output closed", closed)):
             shown = []
             with self.subTest(name), mock.patch.dict(os.environ, self.environ, clear=True), \

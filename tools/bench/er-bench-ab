@@ -19,6 +19,7 @@ settings=$(python3 -I "$bin/bench_common.py" env)
 eval "$settings"
 ini="$ER_MOD_DIR/RTVegetation.ini"
 [ -f "$ini" ] || { echo "no RTVegetation.ini in ER_MOD_DIR: $ER_MOD_DIR" >&2; exit 1; }
+if pgrep -x eldenring.exe >/dev/null; then echo "game already running" >&2; exit 1; fi
 set_key() {
     # Windows ignores case and spaces around "=", and reads the first match.
     entry="^[[:space:]]*${key}[[:space:]]*="
