@@ -8,6 +8,7 @@
 set -eu
 tag=${1:?usage: er-bench-launch <tag> [mangohud-log-options]}
 log_options=${2:-autostart_log=1}
+case $tag in -*|*[!A-Za-z0-9_-]*) echo "tags may contain only letters, digits, - and _, and not start with -" >&2; exit 64;; esac
 bin=$(cd "$(dirname "$0")" && pwd)
 settings=$(python3 -I "$bin/bench_common.py" env ER_SAVE_DIR ER_WORKSPACE)
 eval "$settings"
@@ -17,8 +18,9 @@ baseline="$ER_BENCH_ROOT/save-baseline/$save"
 [ -d "$ER_SAVE_DIR" ] || { echo "ER_SAVE_DIR is not a folder: $ER_SAVE_DIR" >&2; exit 1; }
 if pgrep -x eldenring.exe >/dev/null; then echo "game already running" >&2; exit 1; fi
 HYPRLAND_INSTANCE_SIGNATURE=$(python3 -I "$bin/bench_common.py" hypr-signature); export HYPRLAND_INSTANCE_SIGNATURE
-cp -p "$baseline" "$ER_SAVE_DIR/"
-if [ -f "$baseline.bak" ]; then cp -p "$baseline.bak" "$ER_SAVE_DIR/"; fi
+# Replace the files instead of writing into them: one may be a link to the normal save.
+cp -p --remove-destination "$baseline" "$ER_SAVE_DIR/"
+if [ -f "$baseline.bak" ]; then cp -p --remove-destination "$baseline.bak" "$ER_SAVE_DIR/"; fi
 logs="$ER_BENCH_ROOT/logs/$tag"; mkdir -p "$logs"
 echo "$(date +%s.%N) launch $tag" >> "$logs/events.txt"
 
@@ -33,6 +35,8 @@ echo "$(date +%s.%N) launch $tag" >> "$logs/events.txt"
         i=$((i + 1)); sleep 0.2
     done
 ) &
+mover=$!
+trap 'kill "$mover" 2>/dev/null || true' EXIT
 
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
 export DISPLAY="${DISPLAY:-:0}"

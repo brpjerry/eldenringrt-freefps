@@ -26,6 +26,9 @@ GAME_CLASS = "steam_app_1245620"  # window class: Elden Ring's Steam app ID
 GAME_PROCESS = "eldenring.exe"
 NORMAL_SAVE = "ER0000.sl2"
 
+class BenchError(Exception):
+    """The measurement can't continue or would be wrong."""
+
 class Setting(NamedTuple):
     help: str
     default: str = ""
@@ -129,13 +132,25 @@ def show_game(workspace):
 def game_window_exists():
     return f"class: {GAME_CLASS}" in subprocess.check_output(["hyprctl", "clients"], env=desktop_env(), text=True)
 
+def game_has_focus():
+    window = subprocess.check_output(["hyprctl", "activewindow"], env=desktop_env(), text=True)
+    return f"class: {GAME_CLASS}" in (line.strip() for line in window.splitlines())
+
 def press(*codes):
-    """Press the keys (Linux input event codes) in order, then release them in reverse."""
+    """Press the keys (Linux input event codes) in order, then release them in reverse.
+
+    The input goes to whatever has the focus, so this refuses if that is not the game."""
+    if not game_has_focus():
+        raise BenchError("the game does not have the focus, so no key was pressed")
     events = [f"{code}:1" for code in codes] + [f"{code}:0" for code in reversed(codes)]
     subprocess.run(["ydotool", "key", *events], check=True, env=desktop_env())
 
+def game_is_running():
+    return subprocess.run(["pgrep", "-x", GAME_PROCESS], stdout=subprocess.DEVNULL).returncode == 0
+
 def screenshot(output, path, scale=None):
-    subprocess.run(["grim", "-o", output, *(["-s", str(scale)] if scale else []), str(path)], env=desktop_env())
+    subprocess.run(["grim", "-o", output, *(["-s", str(scale)] if scale else []), str(path)],
+                   check=True, env=desktop_env())
 
 def end_game():
     subprocess.run(["pkill", "-x", GAME_PROCESS])

@@ -12,6 +12,7 @@ import csv
 import glob
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -34,6 +35,7 @@ def frame_time_average(path):
     return (len(times), sum(times) / len(times)) if times else None
 
 def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # run the cleanup when stopped
     ap = argparse.ArgumentParser()
     ap.add_argument("tag", nargs="?", default="nort-baseline")
     ap.add_argument("--seconds", type=int, default=15)
@@ -44,16 +46,21 @@ def main():
     workspace, home = env["ER_WORKSPACE"], env["ER_HOME_WORKSPACE"]
     logs = os.path.join(env["ER_BENCH_ROOT"], "logs", a.tag)
     earlier = set(glob.glob(os.path.join(logs, "*.csv")))
+    if bench.game_is_running():
+        print("ERROR: game already running", file=sys.stderr)
+        return 1
 
     launcher = subprocess.Popen(
         [os.path.join(BIN, "er-bench-launch"), a.tag, f"log_duration={a.seconds},toggle_logging=Shift_L+F2"],
         env={**os.environ, "ER_PROFILE": env["ER_NORT_PROFILE"]})
+    game_seen = False
     try:
         for _ in range(300):
             if launcher.poll() is not None:
                 print("ERROR: launch failed", file=sys.stderr)
                 return 1
             if bench.game_window_exists():
+                game_seen = True
                 break
             time.sleep(0.2)
         else:
@@ -61,6 +68,8 @@ def main():
             return 1
         print(f"Window appeared; waiting {a.title_wait:.0f}s for title screen", flush=True)
         time.sleep(a.title_wait)
+        if launcher.poll() is not None:
+            raise bench.BenchError("the game ended before the title screen")
         bench.notice(f"Benchmarking the stock game on workspace {workspace} for about a minute; "
                      f"workspace {home} comes back after")
         bench.show_game(workspace)
@@ -76,11 +85,14 @@ def main():
         time.sleep(a.seconds + 2)
         if shutil.which("nvidia-smi"):
             subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory,power.draw", "--format=csv"])
+    except bench.BenchError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
     finally:
-        if launcher.poll() is None:
-            try:
-                bench.show_workspace(home)
-            finally:
+        try:
+            bench.show_workspace(home)
+        finally:
+            if game_seen or launcher.poll() is None:  # TERM to the group ends the launcher first
                 bench.end_game()
                 try:
                     launcher.wait(timeout=15)

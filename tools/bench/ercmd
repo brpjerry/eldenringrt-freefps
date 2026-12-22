@@ -5,6 +5,7 @@
 The add-on polls <ER_MOD_DIR>/command.txt every 200 ms from Present and writes
 the reply to <ER_MOD_DIR>/command.done. Exits 2 if no reply arrives within the
 timeout (game not running, paused on a loading screen, or add-on not loaded).
+There is one mailbox, so send one command at a time.
 
 usage: ercmd <command words...> [--timeout S]
 """
@@ -29,8 +30,10 @@ def main():
         raise SystemExit(f"ER_MOD_DIR is not a folder: {mod}")
     done = os.path.join(mod, "command.done")
     before = os.stat(done).st_mtime_ns if os.path.exists(done) else 0
-    with open(os.path.join(mod, "command.txt"), "w") as f:
+    request = os.path.join(mod, "command.txt")
+    with open(request + ".new", "w") as f:
         f.write(" ".join(args) + "\n")
+    os.replace(request + ".new", request)  # the add-on must never see a half-written command
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if os.path.exists(done) and os.stat(done).st_mtime_ns != before:
@@ -38,6 +41,8 @@ def main():
             print(f"{time.time():.3f} {open(done).read().strip()}")
             return 0
         time.sleep(0.05)
+    if os.path.exists(request):
+        os.remove(request)  # otherwise it would take effect later, even in the next launch
     print(f"{time.time():.3f} TIMEOUT waiting for reply to: {' '.join(args)}", file=sys.stderr)
     return 2
 

@@ -29,9 +29,12 @@ CSO_RESOURCES = {
     111: "mipmap_cs_5_0.cso",
 }
 
+def write_if_changed(path: Path, data: bytes):
+    """Keep the time stamp of unchanged files, so that ninja rebuilds only what depends on a change."""
+    if not path.exists() or path.read_bytes() != data:
+        path.write_bytes(data)
+
 def extract_csos_from_pe(pe_path: Path, out_dir: Path):
-    if all((out_dir / name).exists() for name in CSO_RESOURCES.values()):
-        return
     data = pe_path.read_bytes()
     pe_off = struct.unpack_from("<I", data, 0x3C)[0]
     nsects = struct.unpack_from("<H", data, pe_off + 6)[0]
@@ -67,7 +70,7 @@ def extract_csos_from_pe(pe_path: Path, out_dir: Path):
                     _, doff = langs[0]
                     data_rva, data_sz = struct.unpack_from("<II", data, rrptr + doff)
                     file_off = rrptr + (data_rva - rvaddr)
-                    (out_dir / CSO_RESOURCES[rid]).write_bytes(data[file_off:file_off + data_sz])
+                    write_if_changed(out_dir / CSO_RESOURCES[rid], data[file_off:file_off + data_sz])
     for name in CSO_RESOURCES.values():
         assert (out_dir / name).exists(), f"Failed to extract {name}"
 
@@ -191,8 +194,6 @@ def parse_sources(proj_rel: str):
 
 def ensure_vfs_overlay() -> Path:
     vfs = OUT / "xwin-vfs.yaml"
-    if vfs.exists():
-        return vfs
     roots = []
     for base in (XWIN / "crt/include", XWIN / "sdk/include/ucrt", XWIN / "sdk/include/um", XWIN / "sdk/include/shared", XWIN / "sdk/include/winrt", XWIN / "sdk/include/cppwinrt"):
         def walk_dir(d: Path):
@@ -204,7 +205,7 @@ def ensure_vfs_overlay() -> Path:
                     entries.append({"name": p.name, "type": "file", "external-contents": str(p)})
             return entries
         roots.append({"name": str(base), "type": "directory", "contents": walk_dir(base)})
-    vfs.write_text(json.dumps({"version": 0, "case-sensitive": False, "roots": roots}))
+    write_if_changed(vfs, json.dumps({"version": 0, "case-sensitive": False, "roots": roots}).encode())
     return vfs
 
 def main():
@@ -296,7 +297,7 @@ def main():
 
     base_flags = (
         f"clang-cl -m64 --target=x86_64-pc-windows-msvc -msse4.2 -mf16c -mpclmul -Xclang -ivfsoverlay -Xclang {vfs} "
-        "/nologo /c /O2 /MT /GF /Gy /Gw /GR- "
+        "/nologo /showIncludes:user /c /O2 /MT /GF /Gy /Gw /GR- "
         "-Wno-everything "
         + " ".join(f"-imsvc {p}" for p in imsvc) + " "
         + " ".join(f"-I{p}" for p in common_inc) + " "
@@ -308,6 +309,7 @@ def main():
         "",
         "rule cc",
         f"  command = {base_flags} $extra /Fo$out $in",
+        "  deps = msvc",
         "  description = CC $out",
         "",
         "rule rc",
@@ -364,7 +366,7 @@ def main():
 
     # Small Clang-MSVC linkage compat shim (only for local clang-cl builds; never touches repo)
     compat_src = OUT / "clang_compat.cpp"
-    compat_src.write_text(
+    write_if_changed(compat_src, (
         '#include <filesystem>\n'
         '#include <cstring>\n'
         '#include "lockfree_linear_map.hpp"\n'
@@ -378,14 +380,15 @@ def main():
         '  lockfree_linear_map<void *, reshade::vulkan::device_impl *, 8> g_vulkan_devices;\n'
         '}\n'
         'extern "C" void __movsb(unsigned char *dst, const unsigned char *src, size_t n) { std::memcpy(dst, src, n); }\n'
-    )
+    ).encode())
     lines.append(f"build obj/clang_compat.obj: cc {compat_src}")
     lines.append("  extra = /std:c++17 /D_HAS_EXCEPTIONS=0")
     objs.append("obj/clang_compat.obj")
 
     # Resource file
     res_obj = "obj/resource.res"
-    lines.append(f"build {res_obj}: rc {RESHADE}/res/resource.rc")
+    shaders = " ".join(f"{RESHADE}/res/shaders/{name}" for name in CSO_RESOURCES.values())
+    lines.append(f"build {res_obj}: rc {RESHADE}/res/resource.rc | {shaders}")
     objs.append(res_obj)
 
     lines.append(f"build EldenRingRT.dll: link_dll {' '.join(objs)}")
@@ -423,6 +426,7 @@ def main():
 
     if args.install:
         shutil.copyfile(dll, MOD_DLL)
+        (MOD_DLL.parent / "manifest.json").unlink(missing_ok=True)  # describes the build this replaces
         print(f"Installed -> {MOD_DLL}")
 
 if __name__ == "__main__":

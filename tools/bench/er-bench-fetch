@@ -3,11 +3,15 @@
 # Download a CI run's artifacts, run the GPU test on this machine through
 # Proton (vkd3d-proton), and install the runtime into ER_MOD_DIR.
 # usage: er-bench-fetch <run-id>
+# Refuses runs of pull requests from forks: their test program would run here.
 set -eu
 run=${1:?run id}
+case $run in *[!0-9]*) echo "not a run ID: $run" >&2; exit 64;; esac
 bin=$(cd "$(dirname "$0")" && pwd)
 settings=$(python3 -I "$bin/bench_common.py" env ER_PROTON)
 eval "$settings"
+own=$(cd "$bin" && gh api "repos/{owner}/{repo}/actions/runs/$run" --jq '.head_repository.full_name == .repository.full_name')
+[ "$own" = true ] || { echo "run $run was built from another repository; not running its test program" >&2; exit 1; }
 dest="$ER_BENCH_ROOT/builds/run-$run"
 prefix="$ER_BENCH_ROOT/proton-prefix"
 mkdir -p "$prefix" "$ER_MOD_DIR"

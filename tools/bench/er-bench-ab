@@ -2,21 +2,19 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # A/B a launch-time RTVegetation.ini setting across separate game launches.
 # usage: er-bench-ab <tag> <Key> <valueA> <valueB> [rounds=2] [segments=2,2,2]
-# Each launch restores the baseline save (er-bench-launch), loads it, measures
-# with er-bench-session, captures GPU timestamps, then ends the game.
+# Each launch restores the baseline save, loads it, measures, captures GPU
+# timestamps, then ends the game (er-bench-run). Stops at the first failure.
 set -eu
 tag=${1:?tag}; key=${2:?key}; a=${3:?a}; b=${4:?b}; rounds=${5:-2}; segments=${6:-2,2,2}
 if [ "$key" = BatchMode ]; then
-    echo "er-bench-session sets the batch mode itself. Compare modes in one launch: er-bench-session <tag> --segments 2,0,2,0" >&2
+    echo "er-bench-session sets the batch mode itself. Compare modes in one launch: er-bench-run <tag> --segments 2,0,2,0" >&2
     exit 64
 fi
 bin=$(cd "$(dirname "$0")" && pwd)
-settings=$(python3 -I "$bin/bench_common.py" env ER_SAVE_DIR ER_WORKSPACE ER_HOME_WORKSPACE ER_OUTPUT)
+settings=$(python3 -I "$bin/bench_common.py" env)
 eval "$settings"
 ini="$ER_MOD_DIR/RTVegetation.ini"
 [ -f "$ini" ] || { echo "no RTVegetation.ini in ER_MOD_DIR: $ER_MOD_DIR" >&2; exit 1; }
-if pgrep -x eldenring.exe >/dev/null; then echo "game already running" >&2; exit 1; fi
-HYPRLAND_INSTANCE_SIGNATURE=$(python3 -I "$bin/bench_common.py" hypr-signature); export HYPRLAND_INSTANCE_SIGNATURE
 set_key() {
     if grep -q "^$key=" "$ini"; then
         sed -i "s/^$key=.*/$key=$1/" "$ini"
@@ -26,34 +24,15 @@ set_key() {
         printf '%s=%s\n' "$key" "$1" >> "$ini"
     fi
 }
-cleanup() {
-    pkill -x eldenring.exe || true
-    hyprctl dispatch "hl.dsp.focus({ workspace = $ER_HOME_WORKSPACE })" >/dev/null 2>&1 || true
-    set_key "$a"
-}
-trap 'cleanup; exit 143' INT TERM
+trap 'set_key "$a"; echo "restored $key=$a"' EXIT
+trap 'exit 143' INT TERM
 round=1
 while [ "$round" -le "$rounds" ]; do
     for value in "$a" "$b"; do
         run="$tag-r$round-$key$value"
         echo "== $run"
         set_key "$value"
-        python3 -I "$bin/bench_common.py" notice "Launching ELDEN RING on workspace $ER_WORKSPACE for benchmark $run"
-        "$bin/er-bench-launch" "$run" &
-        launcher=$!
-        i=0
-        until "$bin/ercmd" status --timeout 2 >/dev/null 2>&1; do
-            i=$((i + 1))
-            if ! kill -0 "$launcher" 2>/dev/null; then
-                echo "launch failed for $run; see $ER_BENCH_ROOT/logs/$run/me3-launch.log" >&2; cleanup; exit 1
-            fi
-            [ $i -lt 120 ] || { echo "game never answered for $run" >&2; kill "$launcher"; cleanup; exit 1; }
-            sleep 1
-        done
-        "$bin/er-bench-session" "$run" --segments "$segments" --captures 2 | grep -E 'mode |ERROR' || true
-        wait "$launcher" || true
+        "$bin/er-bench-run" "$run" --segments "$segments" --captures 2
     done
     round=$((round + 1))
 done
-set_key "$a"
-echo "restored $key=$a"

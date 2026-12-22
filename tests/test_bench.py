@@ -149,7 +149,10 @@ while [ -e "$GAME" ]; do
 done''',
     "pgrep": '[ -e "$GAME" ]',
     "pkill": 'echo "pkill $*" >> "$CALLS"; rm -f "$GAME"',
-    "hyprctl": '''echo "hyprctl $*" >> "$CALLS"; [ "$1" != clients ] || echo "class: steam_app_1245620"''',
+    "hyprctl": '''echo "hyprctl $*" >> "$CALLS"
+case $1 in clients) echo "class: steam_app_1245620";; activewindow) echo "class: ${FOCUSED:-steam_app_1245620}";; esac''',
+    "ydotool": 'echo "ydotool $*" >> "$CALLS"',
+    "gh": 'echo "gh $*" >> "$CALLS"; echo "$OWN_RUN"',
     "announce": 'echo "announce $*" >> "$CALLS"',
     "sleep": f'exec {shutil.which("sleep")} 0.02',
     "python3": f'exec {sys.executable} "$@"',
@@ -170,8 +173,9 @@ class DryRunTests(TempFolder):
         self.write("data/me3/er-bench.me3", 'savefile = "er-bench.sl2"\n')
         self.write("data/save-baseline/er-bench.sl2", "baseline")
         self.ini = self.write("data/me3/RT-Batching-dev/RTVegetation.ini", "[Settings]\nAnimOverlap=2\nAsyncBLAS=1")
-        self.save = self.write("saves/er-bench.sl2", "old")
         self.normal_save = self.write("saves/ER0000.sl2", "precious")
+        self.save = self.root / "saves" / "er-bench.sl2"
+        self.save.symlink_to(self.normal_save)  # restoring the baseline must not write through a link
         (self.root / "runtime" / "hypr" / "instance").mkdir(parents=True)
         self.calls = self.write("calls.txt", "")
         self.environ = {
@@ -189,22 +193,24 @@ class DryRunTests(TempFolder):
         """Replace the measuring part, which takes minutes, with one that records the setting under test."""
         (self.bin / "er-bench-session").write_text(
             '#!/bin/sh\necho "session $* $(grep "^$KEY=" "$ER_MOD_DIR/RTVegetation.ini")" >> "$CALLS"\n'
-            'echo "1.000 mode 2: fps 100.0  mean 100.0"\nrm "$GAME"\n')
+            'rm "$GAME"\nexit "${SESSION_RESULT:-0}"\n')
 
     # Bugs caught: 0, False positives: 0
     def test_launch_names_the_missing_setting_and_starts_nothing(self):
         result = self.run_script("er-bench-launch", "t", ER_SAVE_DIR="")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ER_SAVE_DIR is not set", result.stderr)
-        self.assertEqual((self.calls.read_text(), self.save.read_text()), ("", "old"))
+        self.assertEqual((self.calls.read_text(), self.save.read_text()), ("", "precious"))
 
     # Bugs caught: 0, False positives: 0
-    def test_launch_leaves_a_running_game_and_its_save_alone(self):
+    def test_running_game_and_its_save_are_left_alone(self):
         self.write("game-is-running", "")
-        result = self.run_script("er-bench-launch", "t")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("already running", result.stderr)
-        self.assertEqual((self.calls.read_text(), self.save.read_text()), ("", "old"))
+        for script in ("er-bench-launch", "er-bench-run", "er-bench-nort.py"):
+            with self.subTest(script=script):
+                result = self.run_script(script, "t")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("already running", result.stderr)
+                self.assertEqual((self.calls.read_text(), self.save.read_text()), ("", "precious"))
 
     # Bugs caught: 0, False positives: 0
     def test_ab_alternates_values_from_the_same_save_and_restores_the_first(self):
@@ -234,6 +240,15 @@ class DryRunTests(TempFolder):
         self.assertIn("AsyncBLAS=1", self.ini.read_text().splitlines())
 
     # Bugs caught: 0, False positives: 0
+    def test_ab_stops_and_restores_when_a_measurement_fails(self):
+        self.stub_session()
+        result = self.run_script("er-bench-ab", "tag", "AsyncBLAS", "1", "0", KEY="AsyncBLAS", SESSION_RESULT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls.read_text().count("me3 launch"), 1)
+        self.assertIn("workspace = 3", self.calls.read_text())
+        self.assertIn("AsyncBLAS=1", self.ini.read_text().splitlines())
+
+    # Bugs caught: 0, False positives: 0
     def test_ab_refuses_the_setting_that_segments_override(self):
         result = self.run_script("er-bench-ab", "tag", "BatchMode", "2", "0")
         self.assertNotEqual(result.returncode, 0)
@@ -256,6 +271,36 @@ class DryRunTests(TempFolder):
                 self.assertEqual(session.main(), 1)
                 self.assertEqual(shown, ["8", "3", "game ended"])
         self.assertEqual((self.root / "data/logs/t/session.txt").read_text().count("never reached the world"), 2)
+
+    # Bugs caught: 0, False positives: 0
+    def test_refused_setting_stops_the_measurement(self):
+        reply = self.root / "reply"
+        with mock.patch.object(session, "ERCMD", str(self.write("path/ercmd", f'#!/bin/sh\ncat "{reply}"\n'))):
+            (self.root / "path" / "ercmd").chmod(0o755)
+            reply.write_text("1.000 Batch mode=2")
+            self.assertEqual(session.cmd("batch", "2"), "1.000 Batch mode=2")
+            for refusal in ("1.000 Compact rejected", "1.000 Unknown command"):
+                reply.write_text(refusal)
+                with self.subTest(refusal), self.assertRaisesRegex(bench_common.BenchError, "compact 1: "):
+                    session.cmd("compact", "1")
+
+    # Bugs caught: 0, False positives: 0
+    def test_keys_are_pressed_only_in_the_game(self):
+        self.addCleanup(bench_common.desktop_env.cache_clear)
+        for focused, presses in (("terminal", 0), ("steam_app_1245620", 1)):
+            bench_common.desktop_env.cache_clear()
+            with self.subTest(focused), mock.patch.dict(os.environ, {**self.environ, "FOCUSED": focused}, clear=True):
+                with contextlib.nullcontext() if presses else self.assertRaises(bench_common.BenchError):
+                    bench_common.press(28)
+                self.assertEqual(self.calls.read_text().count("ydotool key 28:1 28:0"), presses)
+
+    # Bugs caught: 0, False positives: 0
+    def test_fetch_runs_nothing_from_another_repository(self):
+        for run_id, own in (("123", "false"), ("../123", "true")):
+            with self.subTest(run_id):
+                result = self.run_script("er-bench-fetch", run_id, OWN_RUN=own, ER_PROTON="proton")
+                self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("gh run download", self.calls.read_text())
 
 if __name__ == "__main__":
     unittest.main()

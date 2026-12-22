@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-"""Drive one benchmark session in an already-launched ELDEN RING.
+"""Drive one benchmark session in an already-launched ELDEN RING. er-bench-run does both.
 
 Shows the game's workspace, loads the Continue save, measures average FPS from
 the add-on frame counter for each segment, collects counters, traces and GPU
 captures, then shows the home workspace again and ends the game.
 
 A segment is a batch mode, optionally with other runtime settings:
-"0", "2", "2:animation=1", "2:asyncblas=0+compact=0".
+"0", "2", "2:animation=1", "2:asyncblas=0+barrieropt=0".
 
 usage: er-bench-session <tag> [--segments 2,0,2,0,2,0] [--seconds 20] [--no-load]
 """
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -35,11 +36,28 @@ def log(out, msg):
         sys.stdout = open(os.devnull, "w")
 
 def cmd(*words, timeout=10):
+    """Send a command to the add-on. Raises if it is refused, so that no wrong setting gets measured."""
     r = subprocess.run([ERCMD, *words, "--timeout", str(timeout)], capture_output=True, text=True)
-    return (r.stdout or r.stderr).strip()
+    reply = (r.stdout or r.stderr).strip()
+    if r.returncode or re.search("rejected|unknown command|no timestamp", reply, re.IGNORECASE):
+        raise bench.BenchError(f"{' '.join(words)}: {reply}")
+    return reply
+
+def capture(out, label, reply_file, limit=15):
+    log(out, cmd("capture", "6", label))
+    end = time.time() + limit
+    reply = ""
+    while time.time() < end:
+        time.sleep(1)
+        with open(reply_file) as f:
+            reply = f.read().strip()
+        if reply.startswith("wrote "):  # replaces the first reply once the CSV is complete
+            log(out, reply)
+            return
+    raise bench.BenchError(f"capture {label} did not finish: {reply}")
 
 def parse(reply):
-    """"<ts> k=v k=v ..." -> (ts, {k: int})"""
+    """'<ts> k=v k=v ...' -> (ts, {k: int})"""
     parts = reply.split()
     vals = {}
     for p in parts[1:]:
@@ -55,7 +73,7 @@ def status():
     return parse(cmd("status"))
 
 def segment_commands(seg):
-    """"2:animation=1+asyncblas=0" -> [("batch", "2"), ("animation", "1"), ("asyncblas", "0")]"""
+    """'2:animation=1+asyncblas=0' -> [("batch", "2"), ("animation", "1"), ("asyncblas", "0")]"""
     mode, _, extra = seg.partition(":")
     return [("batch", mode), *(tuple(s.split("=", 1)) for s in extra.split("+") if s)]
 
@@ -87,12 +105,16 @@ def load_save(out, menu_fps, limit=180):
     refits show up (in world). Loading screens are left alone."""
     end = time.time() + limit
     while time.time() < end:
-        t0, s0 = status()
-        time.sleep(2)
-        t1, s1 = status()
-        frames = max(s1.get("frame", 0) - s0.get("frame", 0), 1)
+        try:
+            t0, s0 = status()
+            time.sleep(2)
+            t1, s1 = status()
+        except bench.BenchError as e:  # the add-on is silent while a loading screen blocks
+            log(out, f"loading, {e}")
+            continue
+        frames = max(s1["frame"] - s0["frame"], 1)
         fps = frames / max(t1 - t0, 1e-3)
-        veg = (s1.get("vegetation", 0) - s0.get("vegetation", 0)) / frames
+        veg = (s1["vegetation"] - s0["vegetation"]) / frames
         if veg > 20 and fps > 10:
             log(out, f"in world fps={fps:.1f} vegetation/frame={veg:.1f}")
             return True
@@ -118,6 +140,9 @@ def main():
     ap.add_argument("--keep", action="store_true", help="leave the game running afterwards")
     ap.add_argument("--shots", action="store_true", help="full-resolution screenshot in the middle of each segment")
     a = ap.parse_args()
+    labels = [f"{a.tag}-{segment_label(seg)}" for seg in a.captures.split(",")]
+    if not all(re.fullmatch(r"\w[\w-]{0,62}", label, re.ASCII) for label in labels):
+        ap.error(f"the add-on allows only letters, digits, - and _, and at most 63 characters, in {labels}")
     env = bench.settings("ER_WORKSPACE", "ER_HOME_WORKSPACE", "ER_OUTPUT")
     workspace, home, output = env["ER_WORKSPACE"], env["ER_HOME_WORKSPACE"], env["ER_OUTPUT"]
     logs = os.path.join(env["ER_BENCH_ROOT"], "logs", a.tag)
@@ -153,15 +178,11 @@ def main():
             log(out, "segment " + json.dumps(row))
             log(out, cmd("batchstatus"))
         if not a.no_captures:
-            for seg in a.captures.split(","):
+            for seg, label in zip(a.captures.split(","), labels):
                 for words in segment_commands(seg):
                     log(out, cmd(*words))
                 time.sleep(2)
-                log(out, cmd("capture", "6", f"{a.tag}-{segment_label(seg)}"))
-                # Reply is rewritten when the capture is written (after ~14 frames).
-                time.sleep(4)
-                with open(os.path.join(env["ER_MOD_DIR"], "command.done")) as done:
-                    log(out, done.read().strip())
+                capture(out, label, os.path.join(env["ER_MOD_DIR"], "command.done"))
             log(out, cmd("batch", "2"))
             time.sleep(1)
             log(out, cmd("batchaudit", a.tag))
@@ -169,17 +190,18 @@ def main():
             log(out, cmd("audit", a.tag))
             time.sleep(3)
             log(out, cmd("batchstatus"))
+    except bench.BenchError as e:
+        log(out, f"ERROR: {e}")
+        return 1
     finally:
+        # First the desktop and the game, because writing logs can fail.
         try:
             bench.show_workspace(home)
-            log(out, f"workspace {home} is back")
-        except Exception as e:
-            log(out, f"failed to restore workspace {home}: {e}")
+        finally:
+            if not a.keep:
+                bench.end_game()
         with open(os.path.join(logs, "segments.json"), "w") as f:
             json.dump(results, f, indent=1)
-        if not a.keep:
-            bench.end_game()
-            log(out, "game terminated")
     for line in summary(results):
         log(out, line)
     return 0

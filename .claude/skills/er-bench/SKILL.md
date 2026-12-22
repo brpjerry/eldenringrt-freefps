@@ -33,7 +33,7 @@ second checkout or worktree, export `ER_BENCH_ROOT` with the absolute path of th
 Skip this section if `bench.env` is already there.
 
 1. Commands: `command -v python3 hyprctl ydotool grim mangohud me3 notify-send gh` must print a path for
-   each (`gh` is only for CI builds). `ydotoold` must run. The scripts use the dispatcher calls of
+   each (`gh` is only for CI builds). Python must be 3.11 or newer and `ydotoold` must run. The scripts use the dispatcher calls of
    Hyprland's Lua configuration (`hl.dsp.focus(...)`).
 2. Settings: copy `tools/bench/bench.env.example` to `<ER_BENCH_ROOT>/bench.env` and fill in the
    required values; the comments say where to find them. A script that misses one names it.
@@ -45,7 +45,9 @@ Skip this section if `bench.env` is already there.
 5. Baseline save: the user does this part.
    - In `ER_SAVE_DIR`, copy the save they play on (normally `ER0000.sl2`) to `er-bench.sl2`.
    - Run `me3 launch -g eldenring -p <ER_BENCH_ROOT>/me3/er-bench.me3`, load a character, stand at the
-     test view with ray tracing at the quality to test, and quit to the desktop.
+     test view with ray tracing at the quality to test, and quit to the desktop. The view must be outdoors
+     with a lot of vegetation: the scripts recognize the loaded world by more than 20 vegetation refits
+     per frame. For any other view, load the save by hand and use `er-bench-session --no-load`.
    - Copy `er-bench.sl2`, and `er-bench.sl2.bak` if it exists, from `ER_SAVE_DIR` to
      `<ER_BENCH_ROOT>/save-baseline/`. From now on `CONTINUE` on the title screen loads this view.
 
@@ -64,7 +66,8 @@ save someone plays on. The scripts refuse `ER0000.sl2`, but they can't know abou
   Don't build, run tests or start agents until the benchmark is done.
 - **The build under test is in `ER_MOD_DIR`**, one of:
   - `tools/bench/er-bench-fetch <run-id>`: the MSVC build of a CI run (`gh run list`). It runs the
-    standalone GPU test first and installs only if that passes. Use this for numbers you publish.
+    standalone GPU test first and installs only if that passes. Use this for numbers you publish. This
+    executes the build on this computer, so it refuses pull requests from forks.
   - `.venv/bin/python tools/bench/build_local.py --install`: a clang-cl build of the working tree for
     quick experiments. Needs `scripts/prepare.py`, `requirements-build.txt` in the venv, `clang-cl`,
     `lld-link`, `llvm-rc`, `ninja`, and the Windows SDK from `xwin` (`ER_XWIN_DIR`).
@@ -78,25 +81,25 @@ Compare a launch-time setting, two launches per value (A, B, A, B), about two to
 tools/bench/er-bench-ab overlap AnimOverlap 2 0        # <tag> <Key> <A> <B> [rounds=2] [segments=2,2,2]
 ```
 
-Afterwards the setting is back at the first value, whatever it was before. Tags may contain letters,
-digits, `-` and `_`; keep them short, because the add-on rejects capture labels of 64 characters or more.
+It stops at the first failure. Afterwards the setting is back at the first value, whatever it was before.
+Tags may contain letters, digits, `-` and `_`, and must not start with `-`. Keep them short: capture
+labels, made from the tag and the segment, may have at most 63 characters.
 
 Compare something that can change while the game runs in one launch, which avoids launch noise. A
 segment is a batch mode, optionally with add-on commands (`animation`, `barrieropt`, `coalesce`,
-`animoverlap`, `compact`, `asyncblas`, `interval`). A command stays in effect until another segment
-changes it, so name it in every segment:
+`animoverlap`, `asyncblas`, `interval`). A command stays in effect until another segment or capture
+changes it, so name it in every one:
 
 ```sh
-tools/bench/er-bench-launch modes &
-until tools/bench/ercmd status --timeout 2; do sleep 1; done
-tools/bench/er-bench-session modes --segments 2:animation=1,2:animation=0,2:animation=1,2:animation=0
+tools/bench/er-bench-run scope --segments 2:animation=1,2:animation=0,2:animation=1,2:animation=0 \
+    --captures 2:animation=1,2:animation=0
 ```
 
-`BatchMode` can only be compared this way (`--segments 2,0,2,0`), because each segment sets it.
+- `BatchMode` can only be compared this way (`--segments 2,0,2,0`), because each segment sets it.
+- `CompactStaticBLAS` can't: it works only from the launch on. Use `er-bench-ab`.
 
-Compare two builds with the first command's procedure by hand: install build A, run
-`er-bench-launch` and `er-bench-session` as above with `--segments 2,2,2`, then the same for build B,
-then A and B again. Use a new tag each time.
+Compare two builds: install build A, run `tools/bench/er-bench-run a1 --segments 2,2,2 --captures 2`,
+install build B and run the same with tag `b1`, then A and B again as `a2` and `b2`.
 
 Measure the stock game without the mod: `tools/bench/er-bench-nort.py`. It needs
 `me3/er-bench-nort.me3`, a copy of the profile without the `EldenRingRT.dll` entry, and uses fixed waits.
@@ -104,7 +107,7 @@ Measure the stock game without the mod: `tools/bench/er-bench-nort.py`. It needs
 While a benchmark runs:
 
 - The game's workspace is on screen only while measuring, because a hidden game runs at about 2 FPS.
-  Don't cover it, switch workspaces, or run anything that needs the user's approval in that time: the
+  Don't cover it, switch workspaces (a key press then stops the run with an error), or run anything that needs the user's approval in that time: the
   prompt may be on the workspace that is hidden.
 - Never edit a script in `tools/bench/` that is running. `sh` reads its file bit by bit and continues in
   the edited text.
@@ -114,9 +117,9 @@ While a benchmark runs:
 ## Read the results
 
 1. Open `<ER_BENCH_ROOT>/logs/<run>/view.png` of every run. All must show the same view, without a
-   menu or loading screen. Discard a run that doesn't, or that has an `ERROR` line.
-2. `er-bench-ab` prints a `mode 2: fps …  mean …` line per launch, below the name of the run. The same
-   lines are in `logs/<run>/session.txt`, all numbers in `segments.json`.
+   menu or loading screen. Discard a run that doesn't, or that ended with an error.
+2. The last line of each launch is `mode 2: fps …  mean …`, below the name of the run. The same output
+   is in `logs/<run>/session.txt`, all numbers in `segments.json`.
 3. Average the means of each value over its launches, and also compare each A with the B after it.
    **The same build differs by about ±1 FPS from launch to launch.** A difference counts only if it is
    larger than that and has the same sign in every pair. Otherwise add rounds, or report "within noise".
@@ -125,8 +128,9 @@ While a benchmark runs:
    cd <ER_MOD_DIR>/captures
    <repo>/tools/bench/gpuprof.py gpuprofile_overlap-r1-AnimOverlap2-2.csv gpuprofile_overlap-r1-AnimOverlap0-2.csv
    ```
-   The columns are GPU milliseconds and passes per frame. A lower time in one pass that doesn't show up
-   in the FPS is not an improvement.
+   The columns are GPU milliseconds and passes per frame, on the direct queue only: with `AsyncBLAS=1`
+   the refits run on another queue and are missing. Refits skipped by `UpdateInterval` count as passes.
+   A lower time in one pass that doesn't show up in the FPS is not an improvement.
 
 Report the platform (GPU, driver, Proton, game version, resolution, RT quality), the setting or builds
 compared, every per-launch mean, and whether the difference exceeds the noise. Add accepted and rejected
