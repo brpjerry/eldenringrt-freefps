@@ -52,7 +52,8 @@ Skip this section if `bench.env` is already there.
      `<ER_BENCH_ROOT>/save-baseline/`. From now on `CONTINUE` on the title screen loads this view.
 
 **Every launch overwrites the profile's save with the baseline.** Never give the profile the name of a
-save someone plays on. The scripts refuse `ER0000.sl2`, but they can't know about other names.
+save someone plays on. The scripts refuse `ER0000.sl2` and any name that another profile in ME3's
+profile folder uses. They can't know about profiles kept elsewhere or about `me3 launch --savefile`.
 
 ## Before every benchmark
 
