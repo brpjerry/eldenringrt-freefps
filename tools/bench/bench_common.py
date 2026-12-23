@@ -7,7 +7,7 @@ machine go into <ER_BENCH_ROOT>/bench.env (see bench.env.example); a variable
 set in the environment wins over the file.
 
 usage: bench_common.py env [REQUIRED_NAME...]   shell "export" lines for all settings
-       bench_common.py save-name <profile>      save file that an ME3 profile uses
+       bench_common.py save-name <profile>      save file that an ME3 profile uses, if it may be overwritten
        bench_common.py hypr-signature           newest running Hyprland instance
        bench_common.py notice <text>            announce synthetic input, then wait
 """
@@ -98,6 +98,37 @@ def save_name(profile):
                          "Every launch overwrites it with the baseline, so it must not be a save you play on.")
     return name
 
+def me3_profile_folders():
+    """Folders that ME3 lists profiles from: its own, and the one its settings name instead."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser() / "me3"
+    folders = [config / "profiles"]
+    for file in (Path("/etc/me3/me3.toml"), config / "me3.toml"):
+        if file.is_file():
+            folder = tomllib.loads(file.read_text(encoding="utf-8")).get("profile_dir")
+            if folder:
+                folders.append(Path(folder))
+    return folders
+
+def refuse_shared_save(name, profile):
+    """Exit if a profile that isn't one of the benchmark's own uses the save file that every launch overwrites."""
+    # er-bench-nort.py puts its profile into ER_PROFILE, so look up the usual one without it.
+    usual = settings(environ={key: value for key, value in os.environ.items() if key != "ER_PROFILE"})
+    own = {Path(path).resolve() for path in (profile, usual["ER_PROFILE"], usual["ER_NORT_PROFILE"])}
+    for folder in me3_profile_folders():
+        for other in sorted(folder.glob("*.me3")):
+            if other.resolve() in own:
+                continue
+            try:
+                used = tomllib.loads(other.read_text(encoding="utf-8")).get("savefile", "")
+            except (OSError, ValueError) as error:
+                raise SystemExit(f"Can't tell which save file {other} uses: {error}. Every launch overwrites "
+                                 f"{name}, so repair that profile or move it away first.") from None
+            if used.lower() == name.lower():  # to a Windows program they are the same file
+                raise SystemExit(f"{other} uses the save file {name} too. Every launch overwrites it with the "
+                                 "baseline, and the progress made with that profile would be lost. Set another "
+                                 f'savefile in {profile}, for example "er-bench.sl2", and rename the files in '
+                                 "save-baseline to match.")
+
 def hypr_signature():
     """Newest Hyprland instance; an inherited signature may be from an earlier login."""
     folder = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "hypr"
@@ -161,7 +192,9 @@ def main(argv):
             for name, value in settings(*required).items():
                 print(f"export {name}={shlex.quote(value)}")
         case ["save-name", profile]:
-            print(save_name(profile))
+            name = save_name(profile)
+            refuse_shared_save(name, profile)
+            print(name)
         case ["hypr-signature"]:
             print(hypr_signature())
         case ["notice", text]:
