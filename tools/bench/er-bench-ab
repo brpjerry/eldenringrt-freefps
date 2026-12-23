@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# A/B a launch-time RTVegetation.ini setting across separate game launches.
+# usage: er-bench-ab <tag> <Key> <valueA> <valueB> [rounds=2] [segments=2,2,2]
+# Each launch restores the baseline save, loads it, measures, captures GPU
+# timestamps, then ends the game (er-bench-run). Stops at the first failure.
+set -eu
+tag=${1:?tag}; key=${2:?key}; a=${3:?a}; b=${4:?b}; rounds=${5:-2}; segments=${6:-2,2,2}
+if echo "$key" | grep -qix BatchMode; then
+    echo "each segment sets the batch mode itself. Compare modes in one launch: er-bench-run <tag> --segments 2,0,2,0" >&2
+    exit 64
+fi
+if ! echo "$segments" | grep -Eqx '[012](,[012])*'; then
+    echo "segments may only be batch modes here, because other settings could override $key. Compare those with er-bench-run" >&2
+    exit 64
+fi
+bin=$(cd "$(dirname "$0")" && pwd)
+settings=$(python3 -I "$bin/bench_common.py" env)
+eval "$settings"
+ini="$ER_MOD_DIR/RTVegetation.ini"
+[ -f "$ini" ] || { echo "no RTVegetation.ini in ER_MOD_DIR: $ER_MOD_DIR" >&2; exit 1; }
+if pgrep -x eldenring.exe >/dev/null; then echo "game already running" >&2; exit 1; fi
+set_key() {
+    # Windows ignores case and spaces around "=", and reads the first match.
+    entry="^[[:space:]]*${key}[[:space:]]*="
+    if grep -qi "$entry" "$ini"; then
+        sed -i "s/$entry.*/$key=$1/I" "$ini"
+    else
+        echo "adding $key, which was not in RTVegetation.ini; check that the build knows it" >&2
+        # Start on a new line even if the file does not end with one.
+        [ -z "$(tail -c 1 "$ini")" ] || echo >> "$ini"
+        printf '%s=%s\n' "$key" "$1" >> "$ini"
+    fi
+}
+trap 'set_key "$a"; echo "restored $key=$a"' EXIT
+trap 'exit 143' INT TERM
+round=1
+while [ "$round" -le "$rounds" ]; do
+    for value in "$a" "$b"; do
+        run="$tag-r$round-$key$value"
+        echo "== $run"
+        set_key "$value"
+        "$bin/er-bench-run" "$run" --segments "$segments" --captures 2
+    done
+    round=$((round + 1))
+done

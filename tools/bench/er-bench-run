@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Launch the game, measure one session in it, and end it. Fails if either part fails.
+# usage: er-bench-run <tag> [er-bench-session options]
+set -eu
+tag=${1:?usage: er-bench-run <tag> [er-bench-session options]}; shift
+bin=$(cd "$(dirname "$0")" && pwd)
+settings=$(python3 -I "$bin/bench_common.py" env ER_SAVE_DIR ER_WORKSPACE ER_HOME_WORKSPACE ER_OUTPUT)
+eval "$settings"
+if pgrep -x eldenring.exe >/dev/null; then echo "game already running" >&2; exit 1; fi
+HYPRLAND_INSTANCE_SIGNATURE=$(python3 -I "$bin/bench_common.py" hypr-signature); export HYPRLAND_INSTANCE_SIGNATURE
+python3 -I "$bin/bench_common.py" notice "Launching ELDEN RING on workspace $ER_WORKSPACE for benchmark $tag"
+cleanup() {
+    pkill -x eldenring.exe || true
+    kill "$launcher" 2>/dev/null || true
+    hyprctl dispatch "hl.dsp.focus({ workspace = $ER_HOME_WORKSPACE })" >/dev/null 2>&1 || true
+}
+"$bin/er-bench-launch" "$tag" &
+launcher=$!
+trap cleanup EXIT
+trap 'exit 143' INT TERM
+i=0
+until "$bin/ercmd" status --timeout 2 >/dev/null 2>&1; do
+    i=$((i + 1))
+    kill -0 "$launcher" 2>/dev/null || { echo "launch failed for $tag; see $ER_BENCH_ROOT/logs/$tag/me3-launch.log" >&2; exit 1; }
+    [ $i -lt 120 ] || { echo "game never answered for $tag" >&2; exit 1; }
+    sleep 1
+done
+"$bin/er-bench-session" "$tag" "$@"
+wait "$launcher" || true
+trap - EXIT  # the session has cleaned up already

@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Download a CI run's artifacts, run the GPU test on this machine through
+# Proton (vkd3d-proton), and install the runtime into ER_MOD_DIR.
+# usage: er-bench-fetch <run-id>
+# Refuses runs of pull requests from forks: their test program would run here.
+set -eu
+run=${1:?run id}
+case $run in *[!0-9]*) echo "not a run ID: $run" >&2; exit 64;; esac
+bin=$(cd "$(dirname "$0")" && pwd)
+settings=$(python3 -I "$bin/bench_common.py" env ER_PROTON)
+eval "$settings"
+own=$(cd "$bin" && gh api "repos/{owner}/{repo}/actions/runs/$run" --jq '.head_repository.full_name == .repository.full_name')
+[ "$own" = true ] || { echo "run $run was built from another repository; not running its test program" >&2; exit 1; }
+dest="$ER_BENCH_ROOT/builds/run-$run"
+prefix="$ER_BENCH_ROOT/proton-prefix"
+mkdir -p "$prefix" "$ER_MOD_DIR"
+rm -rf "$dest"; mkdir -p "$dest"
+(cd "$bin" && gh run download "$run" -D "$dest")
+test_exe=$(find "$dest" -path '*/gpu-test-*/native_batch_test.exe' | head -1)
+package=$(find "$dest" -path '*/windows-x64-*/*.zip' | head -1)
+[ -n "$test_exe" ] && [ -n "$package" ] || { echo "run $run has no GPU test or package artifact" >&2; exit 1; }
+test_dir=$(dirname "$test_exe")
+printf '@echo off\r\nnative_batch_test.exe > out.txt 2>&1\r\necho exit=%%ERRORLEVEL%% >> out.txt\r\n' > "$test_dir/run.bat"
+(cd "$test_dir" && STEAM_COMPAT_DATA_PATH="$prefix" \
+    STEAM_COMPAT_CLIENT_INSTALL_PATH="$ER_STEAM_DIR" timeout 300 "$ER_PROTON" run run.bat > proton.log 2>&1) \
+    || { echo "Proton failed; see $test_dir/proton.log" >&2; exit 1; }
+# proton run can return before the test process finishes writing.
+i=0; until grep -q 'exit=' "$test_dir/out.txt" 2>/dev/null; do i=$((i + 1)); [ $i -lt 240 ] || break; sleep 0.5; done
+grep -E 'Adapter|PASS|FAIL|exit=' "$test_dir/out.txt" || true
+grep -q 'exit=0' "$test_dir/out.txt" || { echo "GPU test failed; not installing" >&2; exit 1; }
+python3 -I -m zipfile -e "$package" "$dest/extract"
+pkg=$(dirname "$(find "$dest/extract" -name EldenRingRT.dll | head -1)")
+cp "$pkg/EldenRingRT.dll" "$pkg/manifest.json" "$ER_MOD_DIR/"
+# Builds with the built-in add-on ship no RT-Pass-Probe.addon64; older builds still do.
+if [ -f "$pkg/RT-Pass-Probe.addon64" ]; then cp "$pkg/RT-Pass-Probe.addon64" "$ER_MOD_DIR/"; else rm -f "$ER_MOD_DIR/RT-Pass-Probe.addon64"; fi
+echo "installed $(sha256sum "$ER_MOD_DIR/EldenRingRT.dll" | cut -c1-16) from run $run into $ER_MOD_DIR"

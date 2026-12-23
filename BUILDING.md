@@ -56,7 +56,7 @@ python scripts/check_repo.py
 git diff --check
 ```
 
-The check scans Git-visible files for unwanted binaries, captures, saves, personal Windows paths and common credential patterns. It also checks source/package layout, the pinned integration patch, and the public profile. It is a release hygiene check, not a guarantee that every possible secret has been detected.
+The check scans Git-visible files for unwanted binaries, captures, saves, personal Windows, Linux and macOS paths and common credential patterns. It also checks source/package layout, the pinned integration patch, and the public profile. It is a release hygiene check, not a guarantee that every possible secret has been detected.
 
 The source repo deliberately excludes generated dependencies, build outputs, diagnostic saves and local customized profiles. Upload the portable ZIP as a release asset rather than committing compiled binaries.
 
