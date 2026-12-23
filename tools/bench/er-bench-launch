@@ -4,15 +4,16 @@
 # frame-time logging (HUD hidden). The game window is moved to workspace
 # ER_WORKSPACE as soon as it appears, so the current workspace stays put.
 # Blocks until the game exits.
-# usage: er-bench-launch <tag> [mangohud-log-options=autostart_log=1]
+# usage: er-bench-launch <tag> [mangohud-log-options=autostart_log=1] [me3-profile=$ER_PROFILE]
 set -eu
-tag=${1:?usage: er-bench-launch <tag> [mangohud-log-options]}
+tag=${1:?usage: er-bench-launch <tag> [mangohud-log-options] [me3-profile]}
 log_options=${2:-autostart_log=1}
 case $tag in -*|*[!A-Za-z0-9_-]*) echo "tags may contain only letters, digits, - and _, and not start with -" >&2; exit 64;; esac
 bin=$(cd "$(dirname "$0")" && pwd)
 settings=$(python3 -I "$bin/bench_common.py" env ER_SAVE_DIR ER_WORKSPACE)
 eval "$settings"
-save=$(python3 -I "$bin/bench_common.py" save-name "$ER_PROFILE")
+profile=${3:-$ER_PROFILE}
+save=$(python3 -I "$bin/bench_common.py" save-name "$profile")
 baseline="$ER_BENCH_ROOT/save-baseline/$save"
 [ -f "$baseline" ] || { echo "baseline save not found: $baseline" >&2; exit 1; }
 [ -d "$ER_SAVE_DIR" ] || { echo "ER_SAVE_DIR is not a folder: $ER_SAVE_DIR" >&2; exit 1; }
@@ -49,5 +50,5 @@ if [ -n "${ER_LAUNCH_ENV:-}" ]; then
     # shellcheck source=/dev/null
     . "$ER_LAUNCH_ENV"
 fi
-"$ER_ME3" launch -g eldenring -p "$ER_PROFILE" > "$logs/me3-launch.log" 2>&1
+"$ER_ME3" launch -g eldenring -p "$profile" > "$logs/me3-launch.log" 2>&1
 echo "$(date +%s.%N) exited" >> "$logs/events.txt"

@@ -202,39 +202,46 @@ class DryRunTests(TempFolder):
         self.assertIn("ER_SAVE_DIR is not set", result.stderr)
         self.assertEqual((self.calls.read_text(), self.save.read_text()), ("", "precious"))
 
+    def stub_short_game(self):
+        """Replace the game with one that ends at once and never shows a window."""
+        self.write("path/me3", '#!/bin/sh\necho "me3 $*" >> "$CALLS"\necho progress > "$ER_SAVE_DIR/er-bench.sl2"\n')
+        self.write("path/hyprctl", "#!/bin/sh\n")
+
     # Bugs caught: 0, False positives: 0
     def test_launch_stops_when_another_profile_uses_its_save(self):
-        self.write(".config/me3/me3.toml", f"profile_dir = '{self.root}/other-folder'\n")
+        self.stub_short_game()
+        settings = self.write(".config/me3/me3.toml", f"profile_dir = '{self.root}/other-folder'\n")
         for name, text in (
             (".config/me3/profiles/everyday.me3", 'savefile = "er-bench.sl2"\n'),
             (".config/me3/profiles/everyday.me3", 'savefile = "ER-Bench.SL2"\n'),  # the same file for the game
             ("other-folder/everyday.me3", 'savefile = "er-bench.sl2"\n'),
             (".config/me3/profiles/everyday.me3", "savefile = "),  # broken, so it may be the same
+            (".config/me3/me3.toml", "profile_dir = "),
         ):
             with self.subTest(name=name, text=text):
-                other = self.write(name, text)
+                named = self.write(name, text)
                 result = self.run_script("er-bench-launch", "t")
+                if named != settings:
+                    named.unlink()
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(str(other), result.stderr)
+                self.assertIn(str(named), result.stderr)
                 self.assertIn("er-bench.sl2", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual((self.calls.read_text(), self.save.read_text()), ("", "precious"))
-                other.unlink()
 
     # Bugs caught: 0, False positives: 0
-    def test_benchmark_profiles_may_share_their_save(self):
+    def test_profiles_with_and_without_the_mod_may_share_their_save(self):
+        self.stub_short_game()
         folder = self.root / ".config/me3/profiles"
         self.write(folder / "everyday.me3", 'savefile = "everyday.sl2"\n')
         self.write(folder / "normal-save.me3", "")
-        self.write(folder / "er-bench-nort.me3", 'savefile = "er-bench.sl2"\n')
-        profile = self.root / "data/me3/er-bench.me3"
-        (folder / "er-bench.me3").symlink_to(profile)
-        nort = str(folder / "er-bench-nort.me3")
-        # er-bench-nort.py launches its profile as ER_PROFILE.
-        for launched in (str(profile), nort):
-            with self.subTest(launched):
-                result = self.run_script("bench_common.py", "save-name", launched, ER_PROFILE=launched, ER_NORT_PROFILE=nort)
-                self.assertEqual((result.stdout, result.stderr), ("er-bench.sl2\n", ""))
+        modded = self.write(folder / "modded.me3", 'savefile = "er-bench.sl2"\n')
+        stock = self.write(folder / "stock.me3", 'savefile = "er-bench.sl2"\n')
+        for script, launched in (("er-bench-launch", modded), ("er-bench-nort.py", stock)):
+            with self.subTest(script):
+                self.calls.write_text("")
+                result = self.run_script(script, "t", ER_PROFILE=str(modded), ER_NORT_PROFILE=str(stock))
+                self.assertIn(f"me3 launch -g eldenring -p {launched}\n", self.calls.read_text(), result.stderr)
 
     # Bugs caught: 0, False positives: 0
     def test_running_game_and_its_save_are_left_alone(self):

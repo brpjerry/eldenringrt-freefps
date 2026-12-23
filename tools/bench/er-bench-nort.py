@@ -51,8 +51,8 @@ def main():
         return 1
 
     launcher = subprocess.Popen(
-        [os.path.join(BIN, "er-bench-launch"), a.tag, f"log_duration={a.seconds},toggle_logging=Shift_L+F2"],
-        env={**os.environ, "ER_PROFILE": env["ER_NORT_PROFILE"]})
+        [os.path.join(BIN, "er-bench-launch"), a.tag, f"log_duration={a.seconds},toggle_logging=Shift_L+F2",
+         env["ER_NORT_PROFILE"]])
     game_seen = False
     try:
         for _ in range(300):
