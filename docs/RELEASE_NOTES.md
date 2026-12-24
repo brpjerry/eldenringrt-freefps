@@ -1,4 +1,4 @@
-RT Batching 1.3.0 is faster than 1.2.0 with the same picture: about 111 instead of 101 FPS in the benchmark view (4K, RT Maximum, RTX 5090, Linux/Proton). The game without batching ran at about 67 FPS there. Other scenes and graphics cards will differ.
+RT Batching 1.3.0 is faster than 1.2.0 with the same picture: about 111 instead of 101 FPS in the benchmark view (4K, RT Maximum, RTX 5090, Linux/Proton). The game without batching ran at about 67 FPS there. Other scenes and graphics cards will differ. The game limits itself to 60 FPS, and this mod doesn't change that: more than 60 needs a separate FPS unlocker, as in these measurements.
 
 Five new settings in `RTVegetation.ini` bring the gain. All are on by default. To turn one off, close the game and set it to `0`:
 
@@ -6,7 +6,7 @@ Five new settings in `RTVegetation.ini` bring the gain. All are on by default. T
 - `AsyncBLAS=1` updates the ray tracing data on a second GPU queue while the game draws.
 - `BarrierOpt=2` leaves out waits that order nothing. The ones that make one step wait for the results of another stay.
 - `CoalesceSubmits=1` skips empty command lists.
-- `CompactStaticBLAS=1` stores the ray tracing data of things that don't move in about 60% less memory.
+- `CompactStaticBLAS=1` packs the ray tracing data of things that don't move, to about 40% of its size, which makes tracing faster. It stays in its place, so the game doesn't use less graphics memory.
 
 With all five at `0`, the mod works like 1.2.0.
 

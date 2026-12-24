@@ -67,7 +67,7 @@ GPU timestamp breakdown at this view (1.2.0 baseline -> full defaults):
 
 - Animation compute (`CS_anim`, 517 dispatches): `0.980 ms` -> `0.248 ms` (via `AnimOverlap=2` removing ~250 per-object pre-animation barrier drains).
 - Deferred BLAS refits on Direct queue (`BLAS_update`): `0.432 ms` -> `0.080 ms` (offloaded to async compute queue via `AsyncBLAS=1`; 268 refits/frame in 1 mega-batch).
-- Ray tracing (`DispatchRays`): `2.379 ms` -> `2.248 ms` (static BLAS memory compacted from `~98.8 MiB` to `~39.6 MiB`, ~60% reduction across ~187 static BLASes via `CompactStaticBLAS=1`).
+- Ray tracing (`DispatchRays`): `2.379 ms` -> `2.248 ms` (static BLAS data compacted in place from `~98.8 MiB` to `~39.6 MiB`, ~60% smaller, with the allocations unchanged, across ~187 static BLASes via `CompactStaticBLAS=1`).
 - Barrier optimization & empty-list skipping: ~1,475 barriers elided/frame, ~677 barrier calls merged/frame, ~29 empty command lists skipped/frame.
 
 Isolated feature contributions do not sum linearly to +11.8 FPS because GPU saturation (~99% utilization, ~489 W) and overlapping pass latency compress combined gains (e.g., `AnimOverlap=2` alone yields +8.6–9.5 FPS, `AsyncBLAS=1` adds +2.5–3.1 FPS, `BarrierOpt=2` + empty-list skipping adds +1.7–1.9 FPS, and CPU hot-path cleanup adds +0.8–1.0 FPS).
