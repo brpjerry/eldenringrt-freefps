@@ -1,10 +1,10 @@
-RT Batching 1.3.0 is faster than 1.2.0 with the same picture: 112.6 instead of 100.8 FPS in the benchmark view (4K, RT Maximum, RTX 5090, Linux/Proton). The game without batching ran at 66.7 FPS there. Other scenes and graphics cards will differ.
+RT Batching 1.3.0 is faster than 1.2.0 with the same picture: about 111 instead of 101 FPS in the benchmark view (4K, RT Maximum, RTX 5090, Linux/Proton). The game without batching ran at about 67 FPS there. Other scenes and graphics cards will differ.
 
 Five new settings in `RTVegetation.ini` bring the gain. All are on by default. To turn one off, close the game and set it to `0`:
 
 - `AnimOverlap=2` lets the animation of many plants and characters run at the same time. This brings most of the gain.
 - `AsyncBLAS=1` updates the ray tracing data on a second GPU queue while the game draws.
-- `BarrierOpt=2` leaves out waits that order nothing.
+- `BarrierOpt=2` leaves out waits that order nothing. The ones that make one step wait for the results of another stay.
 - `CoalesceSubmits=1` skips empty command lists.
 - `CompactStaticBLAS=1` stores the ray tracing data of things that don't move in about 60% less memory.
 

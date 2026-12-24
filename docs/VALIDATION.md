@@ -74,6 +74,8 @@ Isolated feature contributions do not sum linearly to +11.8 FPS because GPU satu
 
 Visual verification: 4K screenshots captured across stock, 1.2.0, and full-default builds showed mean absolute per-channel pixel differences of `8.87–9.21` (out of 255), below the stock-vs-stock idle-motion floor (`9.60` from wind-animated foliage/particles). Command-stream inspection of Elden Ring's animation command lists confirmed 0 cross-dispatch output buffer reuse within animation batches.
 
+Kept `UNORDERED_ACCESS` round trips (1.3.0): `BarrierOpt` no longer cancels a transition out of `UNORDERED_ACCESS` and straight back, because it orders the dispatches around it. Elden Ring issues about 3 of these per frame at this view (`kept_uav_pairs`), next to about 1,200 barriers that are still elided. CI builds before and after the change, launched in turn on December 23, 2026: 113.4 and 111.2 FPS before, 110.9 and 111.4 FPS after, which is within noise. GPU times per pass were the same, and 12 screenshots showed no artifacts.
+
 Additional rejected experiments during this work:
 
 - `CoalesceSubmits=2` as default: across ~6,400 frames it only coalesced ~0.06 submits/frame (while empty-list skipping alone eliminated ~29 lists/frame), so defaulting to mode `1` preserves the full FPS gain without altering D3D12 queue state-decay boundaries.
