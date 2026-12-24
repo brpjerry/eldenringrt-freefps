@@ -232,9 +232,10 @@ int main(){try{
             b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;b.Transition.StateBefore=sb;b.Transition.StateAfter=sa;
             if(!batch.barrier(1,&b))throw std::runtime_error("BarrierOpt did not absorb a UAV transition");};
         constexpr auto ua=D3D12_RESOURCE_STATE_UNORDERED_ACCESS,srv=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,copy=D3D12_RESOURCE_STATE_COPY_SOURCE;
-        const uint64_t kept=stat_u64("kept_uav_pairs");
+        const uint64_t kept=stat_u64("kept_uav_pairs"),merged=stat_u64("merged_barriers");
         step(ua,srv);step(srv,ua);
         if(batch.empty()||stat_u64("kept_uav_pairs")!=kept+1)throw std::runtime_error("BarrierOpt canceled a UAV round trip");
+        if(stat_u64("merged_barriers")!=merged)throw std::runtime_error("BarrierOpt counted two separate barrier calls as merged");
         submit();
         step(ua,srv);step(srv,copy);step(copy,ua);
         if(batch.empty()||stat_u64("kept_uav_pairs")!=kept+2)throw std::runtime_error("BarrierOpt canceled a UAV round trip of three steps");

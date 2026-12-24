@@ -795,7 +795,12 @@ bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
         p->has_work = true;
         return false;
     }
-    ++p->pending_barrier_calls;
+    bool flushed = false;
+    const auto flush_then_queue = [&](const D3D12_RESOURCE_BARRIER &nb) {
+        p->flush_barriers_only();
+        p->pending_barriers.push_back(nb);
+        flushed = true;
+    };
     for(UINT i=0;i<count;++i){
         const auto& nb = b[i];
         if(nb.Transition.StateBefore == nb.Transition.StateAfter) { ++elided_barriers; continue; }
@@ -813,18 +818,14 @@ bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
             }
         }
         if(conflict_sub){
-            p->flush_barriers_only();
-            p->pending_barriers.push_back(nb);
-            p->pending_barrier_calls = 1;
+            flush_then_queue(nb);
         } else if(match_idx != SIZE_MAX){
             auto& ob = p->pending_barriers[match_idx];
             const bool round_trip = ob.Transition.StateAfter == nb.Transition.StateBefore &&
                                     ob.Transition.StateBefore == nb.Transition.StateAfter;
             if(round_trip && (ob.Transition.StateBefore & D3D12_RESOURCE_STATE_UNORDERED_ACCESS)){
                 // UAV -> B -> UAV also makes the next dispatch wait for the writes of the last one. Keep both.
-                p->flush_barriers_only();
-                p->pending_barriers.push_back(nb);
-                p->pending_barrier_calls = 1;
+                flush_then_queue(nb);
                 ++kept_uav_pairs;
             } else if(ob.Transition.StateAfter == nb.Transition.StateBefore){
                 if(round_trip){
@@ -837,15 +838,14 @@ bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
                     elided_barriers += 1;
                 }
             } else {
-                p->flush_barriers_only();
-                p->pending_barriers.push_back(nb);
-                p->pending_barrier_calls = 1;
+                flush_then_queue(nb);
             }
         } else {
             p->pending_barriers.push_back(nb);
         }
     }
-    if(p->pending_barriers.empty()) p->pending_barrier_calls = 0;
+    // A call that flushed counts only for the barriers queued after that.
+    p->pending_barrier_calls = p->pending_barriers.empty() ? 0 : flushed ? 1 : p->pending_barrier_calls + 1;
     return true;
 }
 bool state::build(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*d,UINT post_count) {
