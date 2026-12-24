@@ -116,8 +116,10 @@ HOW IT WORKS AND TRADE-OFFS
 
 The custom D3D12 runtime groups eligible independent acceleration-structure
 refits after vegetation and other animation, assigns separate scratch memory,
-and submits groups of up to 64. Original resource barriers remain, and groups are flushed before
-dependent work. Scratch memory is reused only after GPU completion.
+and submits groups of up to 64. Groups are flushed before dependent work, and
+scratch memory is reused only after GPU completion. Resource barriers that
+order nothing are merged, held back or left out; BarrierOpt=0 and
+AnimOverlap=0 turn that off.
 
 Default full-rate mode skips no updates and does not lower ray resolution
 or RT quality. Unrecognized or unsupported work keeps its original path.

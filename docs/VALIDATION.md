@@ -67,12 +67,14 @@ GPU timestamp breakdown at this view (1.2.0 baseline -> full defaults):
 
 - Animation compute (`CS_anim`, 517 dispatches): `0.980 ms` -> `0.248 ms` (via `AnimOverlap=2` removing ~250 per-object pre-animation barrier drains).
 - Deferred BLAS refits on Direct queue (`BLAS_update`): `0.432 ms` -> `0.080 ms` (offloaded to async compute queue via `AsyncBLAS=1`; 268 refits/frame in 1 mega-batch).
-- Ray tracing (`DispatchRays`): `2.379 ms` -> `2.248 ms` (static BLAS memory compacted from `~98.8 MiB` to `~39.6 MiB`, ~60% reduction across ~187 static BLASes via `CompactStaticBLAS=1`).
+- Ray tracing (`DispatchRays`): `2.379 ms` -> `2.248 ms` (static BLAS data compacted in place from `~98.8 MiB` to `~39.6 MiB`, ~60% smaller, with the allocations unchanged, across ~187 static BLASes via `CompactStaticBLAS=1`).
 - Barrier optimization & empty-list skipping: ~1,475 barriers elided/frame, ~677 barrier calls merged/frame, ~29 empty command lists skipped/frame.
 
 Isolated feature contributions do not sum linearly to +11.8 FPS because GPU saturation (~99% utilization, ~489 W) and overlapping pass latency compress combined gains (e.g., `AnimOverlap=2` alone yields +8.6–9.5 FPS, `AsyncBLAS=1` adds +2.5–3.1 FPS, `BarrierOpt=2` + empty-list skipping adds +1.7–1.9 FPS, and CPU hot-path cleanup adds +0.8–1.0 FPS).
 
 Visual verification: 4K screenshots captured across stock, 1.2.0, and full-default builds showed mean absolute per-channel pixel differences of `8.87–9.21` (out of 255), below the stock-vs-stock idle-motion floor (`9.60` from wind-animated foliage/particles). Command-stream inspection of Elden Ring's animation command lists confirmed 0 cross-dispatch output buffer reuse within animation batches.
+
+Kept `UNORDERED_ACCESS` round trips (1.3.0): `BarrierOpt` no longer cancels a transition out of `UNORDERED_ACCESS` and straight back, because it orders the dispatches around it. Elden Ring issues about 3 of these per frame at this view (`kept_uav_pairs`), next to about 1,200 barriers that are still elided. CI builds before and after the change, launched in turn on December 23, 2026: 113.4 and 111.2 FPS before, 110.9 and 111.4 FPS after, which is within noise. GPU times per pass were the same, and 12 screenshots showed no artifacts.
 
 Additional rejected experiments during this work:
 
