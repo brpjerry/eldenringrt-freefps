@@ -36,7 +36,7 @@ std::atomic<bool> profiling_active{false};
 std::atomic<uint64_t> candidates{0},accepted{0},batches{0},multi_batches{0},batched_builds{0},max_batch{0};
 std::atomic<uint64_t> reject_post{0},reject_resource{0},reject_input{0},reject_scratch{0},reject_mode{0};
 std::atomic<uint64_t> flush_transition{0},flush_alias{0},flush_dispatch{0},flush_work{0},flush_conflict{0};
-std::atomic<uint64_t> elided_barriers{0},merged_barrier_calls{0},skipped_empty_cls{0},coalesced_submits{0},emitted_submits{0};
+std::atomic<uint64_t> elided_barriers{0},kept_uav_pairs{0},merged_barrier_calls{0},skipped_empty_cls{0},coalesced_submits{0},emitted_submits{0};
 std::atomic<uint64_t> anim_held_post{0},anim_elided_pre{0},anim_elided_uav{0};
 std::atomic<uint64_t> compact_queued{0},compact_done{0},compact_orig_kib{0},compact_new_kib{0};
 std::atomic<uint64_t> async_blas_batches{0},async_blas_builds{0},async_blas_waits{0},async_blas_dropped{0};
@@ -795,7 +795,12 @@ bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
         p->has_work = true;
         return false;
     }
-    ++p->pending_barrier_calls;
+    bool flushed = false;
+    const auto flush_then_queue = [&](const D3D12_RESOURCE_BARRIER &nb) {
+        p->flush_barriers_only();
+        p->pending_barriers.push_back(nb);
+        flushed = true;
+    };
     for(UINT i=0;i<count;++i){
         const auto& nb = b[i];
         if(nb.Transition.StateBefore == nb.Transition.StateAfter) { ++elided_barriers; continue; }
@@ -813,13 +818,17 @@ bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
             }
         }
         if(conflict_sub){
-            p->flush_barriers_only();
-            p->pending_barriers.push_back(nb);
-            p->pending_barrier_calls = 1;
+            flush_then_queue(nb);
         } else if(match_idx != SIZE_MAX){
             auto& ob = p->pending_barriers[match_idx];
-            if(ob.Transition.StateAfter == nb.Transition.StateBefore){
-                if(ob.Transition.StateBefore == nb.Transition.StateAfter){
+            const bool round_trip = ob.Transition.StateAfter == nb.Transition.StateBefore &&
+                                    ob.Transition.StateBefore == nb.Transition.StateAfter;
+            if(round_trip && (ob.Transition.StateBefore & D3D12_RESOURCE_STATE_UNORDERED_ACCESS)){
+                // UAV -> B -> UAV also makes the next dispatch wait for the writes of the last one. Keep both.
+                flush_then_queue(nb);
+                ++kept_uav_pairs;
+            } else if(ob.Transition.StateAfter == nb.Transition.StateBefore){
+                if(round_trip){
                     // Exact A -> B -> A with zero work in between: cancel both!
                     p->pending_barriers.erase(p->pending_barriers.begin() + match_idx);
                     elided_barriers += 2;
@@ -829,15 +838,14 @@ bool state::barrier(UINT count,const D3D12_RESOURCE_BARRIER*b) {
                     elided_barriers += 1;
                 }
             } else {
-                p->flush_barriers_only();
-                p->pending_barriers.push_back(nb);
-                p->pending_barrier_calls = 1;
+                flush_then_queue(nb);
             }
         } else {
             p->pending_barriers.push_back(nb);
         }
     }
-    if(p->pending_barriers.empty()) p->pending_barrier_calls = 0;
+    // A call that flushed counts only for the barriers queued after that.
+    p->pending_barrier_calls = p->pending_barriers.empty() ? 0 : flushed ? 1 : p->pending_barrier_calls + 1;
     return true;
 }
 bool state::build(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*d,UINT post_count) {
@@ -1299,7 +1307,7 @@ extern "C" __declspec(dllexport) void ERBatchStatus(char*buffer,unsigned capacit
      <<" reject_scratch="<<reject_scratch<<" reject_mode="<<reject_mode
      <<" flush_transition="<<flush_transition<<" flush_alias="<<flush_alias<<" flush_dispatch="<<flush_dispatch
      <<" flush_work="<<flush_work<<" flush_conflict="<<flush_conflict
-     <<" barrier_opt="<<barrier_opt<<" elided_barriers="<<elided_barriers<<" merged_barriers="<<merged_barrier_calls
+     <<" barrier_opt="<<barrier_opt<<" elided_barriers="<<elided_barriers<<" kept_uav_pairs="<<kept_uav_pairs<<" merged_barriers="<<merged_barrier_calls
      <<" coalesce="<<coalesce_mode<<" skipped_empty_cls="<<skipped_empty_cls
      <<" coalesced_submits="<<coalesced_submits<<" emitted_submits="<<emitted_submits
      <<" anim_overlap="<<anim_overlap<<" anim_held_post="<<anim_held_post

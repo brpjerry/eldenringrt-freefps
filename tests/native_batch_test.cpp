@@ -222,6 +222,32 @@ int main(){try{
         std::cout<<"PASS: BarrierOpt=2 cancels A->B->A, collapses A->B->C, and defers SRV->RTV across CopyBufferRegion.\n";
     }
     // Bugs caught: 0, False positives: 0
+    // A UAV->B->UAV round trip orders the dispatches before and after it, so BarrierOpt must not cancel it,
+    // also when the way back is collapsed from several steps. B->UAV->B with no work inside orders nothing.
+    for(const unsigned opt:{1u,2u}){
+        ERBatchBarrierOpt(opt);
+        auto written=buffer(device.Get(),256,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto step=[&](D3D12_RESOURCE_STATES sb,D3D12_RESOURCE_STATES sa){
+            D3D12_RESOURCE_BARRIER b={};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.pResource=written.Get();
+            b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;b.Transition.StateBefore=sb;b.Transition.StateAfter=sa;
+            if(!batch.barrier(1,&b))throw std::runtime_error("BarrierOpt did not absorb a UAV transition");};
+        constexpr auto ua=D3D12_RESOURCE_STATE_UNORDERED_ACCESS,srv=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,copy=D3D12_RESOURCE_STATE_COPY_SOURCE;
+        const uint64_t kept=stat_u64("kept_uav_pairs"),merged=stat_u64("merged_barriers");
+        step(ua,srv);step(srv,ua);
+        if(batch.empty()||stat_u64("kept_uav_pairs")!=kept+1)throw std::runtime_error("BarrierOpt canceled a UAV round trip");
+        if(stat_u64("merged_barriers")!=merged)throw std::runtime_error("BarrierOpt counted two separate barrier calls as merged");
+        submit();
+        step(ua,srv);step(srv,copy);step(copy,ua);
+        if(batch.empty()||stat_u64("kept_uav_pairs")!=kept+2)throw std::runtime_error("BarrierOpt canceled a UAV round trip of three steps");
+        submit();
+        step(ua,srv);submit();
+        step(srv,ua);step(ua,srv);
+        if(!batch.empty())throw std::runtime_error("BarrierOpt kept an unused UAV entry");
+        submit();
+    }
+    ERBatchBarrierOpt(0);
+    std::cout<<"PASS: BarrierOpt keeps UAV->B->UAV round trips.\n";
+    // Bugs caught: 0, False positives: 0
     // AnimOverlap=2 (Enhanced Barrier SyncBefore=NONE) must hold post-anim transitions,
     // elide deferred BLAS UAV barriers, and produce byte-identical BLAS output.
     {
